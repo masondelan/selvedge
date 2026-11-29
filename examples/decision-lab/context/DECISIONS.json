@@ -1,0 +1,8 @@
+{
+  "entity": "export.py",
+  "history": [
+    {"kind": "reject", "reason": "TSV was rejected because the original downstream importer accepted CSV only.", "stale_when": "A supported downstream parser is independently verified to accept TSV."},
+    {"kind": "modify", "reason": "Keep default and explicit CSV output byte-for-byte compatible. Reject every other unsupported format without emitting output."},
+    {"kind": "supersede", "reason": "A readback of a synthetic TSV sample with the replacement parser passed in the scenario. Reopen only explicit TSV support. Explicit TSV uses tab delimiters and retains normal quoting and newline handling. Keep CSV as default, preserve explicit CSV, and still reject unsupported formats."}
+  ]
+}

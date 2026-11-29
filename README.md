@@ -31,6 +31,15 @@ over stdio, or use the CLI from an agent with shell access. Decisions stay in
 the same SQLite store in `.selvedge/` when you switch tools.
 No hosted account is required; core storage and retrieval make no LLM calls.
 
+**See what survives a restart.** In the synthetic demo, Selvedge saves a decision
+rejecting plaintext API-key storage in `users.api_key`, then retrieves the
+same reason from a fresh local MCP server process. Two lines from that run:
+
+```text
+One decision. Two local MCP server processes.
+PASS · rejected · confidence: exact
+```
+
 [**Get started**](#quickstart) · [Documentation](https://selvedge.sh/start/what-is-selvedge/) · [Agent compatibility](https://selvedge.sh/reference/compatibility/)
 
 ```bash

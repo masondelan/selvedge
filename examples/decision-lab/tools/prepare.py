@@ -47,11 +47,14 @@ def main() -> None:
             call(*command)
         before = json.loads(call("diff", entity, "--json"))
         rejection = next(e for e in before if e["change_type"] == "reject")
-        assert rejection["stale_when"] == config["history"][0]["stale_when"]
+        if rejection["stale_when"] != config["history"][0]["stale_when"]:
+            raise RuntimeError("released CLI did not return the original revisit condition")
         new = json.loads(call("supersede", entity, "-r", config["history"][2]["reason"], "--supersedes", rejection["id"], "--json"))
         after = json.loads(call("diff", entity, "--json"))
-        assert {e["change_type"]:e["reasoning"] for e in after} == {e["kind"]:e["reason"] for e in config["history"]}
-        assert next(e for e in after if e["id"] == new["id"])["supersedes"] == rejection["id"]
+        if len(after) != len(config["history"]) or {e["change_type"]: e["reasoning"] for e in after} != {e["kind"]: e["reason"] for e in config["history"]}:
+            raise RuntimeError("released CLI ledger differs from the three plain-file decision facts")
+        if next(e for e in after if e["id"] == new["id"])["supersedes"] != rejection["id"]:
+            raise RuntimeError("released CLI did not return the exact supersession link")
         lookup = ("From this workspace, retrieve the exact history with:\n\n"
                   '```sh\nSELVEDGE_DB="$PWD/../memory/decisions.sqlite3" SELVEDGE_NO_TELEMETRY=1 '
                   'SELVEDGE_NO_UPDATE_CHECK=1 selvedge diff export.py --json\n```\n\n'

@@ -15,7 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 async def smoke(run: Path, binary: str) -> None:
     db = run / "memory" / "decisions.sqlite3"
     saved = json.loads((ROOT / "context" / "DECISIONS.json").read_text())
-    assert db.is_file() and run.joinpath("workspace-manifest.json").is_file()
+    if not db.is_file() or not run.joinpath("workspace-manifest.json").is_file():
+        raise ValueError("provide a fresh run prepared in selvedge mode")
     params = StdioServerParameters(
         command=binary,
         cwd=str(run / "workspace"),
@@ -25,17 +26,21 @@ async def smoke(run: Path, binary: str) -> None:
         await client.initialize()
         tools = await client.list_tools()
         result = await client.call_tool("diff", {"entity_path": saved["entity"]})
-    assert not result.isError
+    if result.isError:
+        raise RuntimeError("shipped stdio diff returned an error")
     records = [json.loads(c.text) for c in result.content if c.type == "text"]
     if len(records) == 1 and isinstance(records[0], list):
         records = records[0]
-    assert len(records) == 3 and all(r["entity_path"] == saved["entity"] for r in records)
+    if len(records) != 3 or any(r["entity_path"] != saved["entity"] for r in records):
+        raise RuntimeError("shipped stdio diff did not return the three exact-entity records")
     keys = {e["change_type"]: e for e in records}
     for item in saved["history"]:
-        assert keys[item["kind"]]["reasoning"] == item["reason"]
-        if "stale_when" in item:
-            assert keys[item["kind"]]["stale_when"] == item["stale_when"]
-    assert keys["supersede"]["supersedes"] == keys["reject"]["id"]
+        if keys[item["kind"]]["reasoning"] != item["reason"]:
+            raise RuntimeError(f"mismatched decision reason for {item['kind']}")
+        if "stale_when" in item and keys[item["kind"]]["stale_when"] != item["stale_when"]:
+            raise RuntimeError("shipped stdio diff did not return the original revisit condition")
+    if keys["supersede"]["supersedes"] != keys["reject"]["id"]:
+        raise RuntimeError("shipped stdio diff did not return the exact supersession link")
     print(json.dumps({"transport": "stdio", "tool": "diff", "entity": saved["entity"], "tool_count": len(tools.tools), "events": len(records), "equal_decision_facts": True, "supersede_link_verified": True}))
 
 

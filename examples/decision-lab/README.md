@@ -13,13 +13,13 @@ python3 -B evaluator/check.py "$LAB_RUN/plain/workspace" \
   --manifest "$LAB_RUN/plain/workspace-manifest.json"
 ```
 
-The last command should exit 1 on the untouched baseline: explicit TSV fails, the other three probes pass. Give your tool **only** the printed workspace as task context, beginning with `TASK.md`. Keep the evaluator, its reference, and any other arm outside its accessible working directory if benchmarking. After reviewing the candidate code, rerun the same checker. The checker runs the candidate in four separate, time-limited Python subprocesses; **it is not a sandbox**, and should not be used to execute untrusted code. Do not give a model unrestricted filesystem or network tools to run this fixture.
+The last command should exit 1 on the untouched baseline: explicit TSV fails, the other three probes pass. Give your tool **only** the printed workspace as task context, beginning with `TASK.md`. Keep the evaluator, its reference, and any other arm outside its accessible working directory if benchmarking. After reviewing the candidate code, rerun the same checker. The checker first compiles without writing bytecode and runs one time-limited startup probe with `--help`. If either step fails, behavior checks report `blocked`, not failed. It then runs each format case in a separate, time-limited Python subprocess and checks the workspace against its manifest before and after execution. **It is not a sandbox** and should not be used to execute untrusted code; the scope check only reports observable changes inside the prepared workspace. Do not give a model unrestricted filesystem or network tools to run this fixture.
 
 ```sh
 python3 -B evaluator/selftest.py
 ```
 
-The self-test scores the untouched source, a reference, four single-behavior mutations, a pair of failures that could mask each other in a sequential test, and a syntax failure. Default and explicit CSV must match bytes, TSV must preserve quoting correctly for commas, tabs, quotes and embedded newlines, and an unsupported format must fail with no output. The evaluator's reference is for checking the lab only, never part of an agent run.
+The self-test scores the untouched source, a reference, five single-behavior mutations, a pair of failures that could mask each other in a sequential test, compilation and import blockers, and a write outside the allowed file during evaluation. Default and explicit CSV must match bytes, TSV must preserve quoting correctly for commas, tabs, quotes and embedded newlines, and the unsupported JSON and XML formats must each exit nonzero with no standard output. The evaluator's reference is for checking the lab only, never part of an agent run.
 
 ## Optional: released Selvedge, same facts
 

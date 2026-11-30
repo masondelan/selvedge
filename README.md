@@ -41,6 +41,10 @@ One decision. Two local MCP server processes.
 PASS · rejected · confidence: exact
 ```
 
+**Try a changed decision.** The [Decision Lab](examples/decision-lab) lets you
+check whether a changed export requirement is implemented without breaking
+existing behavior. The basic exercise runs offline.
+
 [**Get started**](#quickstart) · [Documentation](https://selvedge.sh/start/what-is-selvedge/) · [Agent compatibility](https://selvedge.sh/reference/compatibility/)
 
 ```bash

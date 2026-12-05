@@ -27,6 +27,10 @@ Selvedge uses [semantic versioning](https://semver.org/).
   a shaped note so the diagnostic remains visible. Source event `metadata`
   is unchanged. See `docs/recall-output.md` for the explicit contract.
 
+### Changed
+- Require MCP SDK 1.21.1 or later in the 1.x series; 2.x is still excluded.
+  Update any environment pin below 1.21.1 before upgrading Selvedge.
+
 ## [0.3.19]
 
 ### Added

@@ -68,6 +68,61 @@ jobs:
       - name: Run tests with coverage
         run: pytest --cov=selvedge --cov-report=term-missing --tb=short
 
+  mcp-wheel:
+    name: MCP wheel (Python ${{ matrix.python-version }}, ${{ matrix.sdk }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.14"]
+        sdk: ["floor", "latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Build release wheel
+        run: |
+          python -m pip install build
+          python -m build --wheel --outdir "$RUNNER_TEMP/selvedge-dist"
+
+      - name: Install wheel and check stdio persistence
+        env:
+          MCP_SDK: ${{ matrix.sdk }}
+          SELVEDGE_NO_TELEMETRY: "1"
+          SELVEDGE_NO_UPDATE_CHECK: "1"
+        run: |
+          python -m venv "$RUNNER_TEMP/selvedge-venv"
+          env_bin="$RUNNER_TEMP/selvedge-venv/bin"
+          specs=("$RUNNER_TEMP"/selvedge-dist/selvedge-*.whl)
+          if [[ "$MCP_SDK" == "floor" ]]; then
+            # Keep the explicit test pin in sync with pyproject.toml.
+            specs+=("mcp==1.21.1")
+          fi
+          "$env_bin/python" -m pip install "${specs[@]}"
+          "$env_bin/python" -m pip check
+
+          # Run outside the checkout; don't accidentally import source files.
+          cd "$(mktemp -d)"
+          "$env_bin/python" -c 'from importlib.metadata import version; print("mcp", version("mcp"), "pydantic", version("pydantic"))'
+          test -x "$env_bin/selvedge-server"
+          timeout 90 "$env_bin/selvedge" demo --mcp --json > smoke.json
+          cat smoke.json
+          "$env_bin/python" - <<'PY'
+          import json
+
+          with open("smoke.json", encoding="utf-8") as stream:
+              result = json.load(stream)
+          assert result["status"] == "ok", result
+          assert result["transport"] == "stdio", result
+          assert result["isolated"] is True and result["server_processes"] == 2, result
+          assert result["event_id"] and result["retrieved_event_id"] == result["event_id"], result
+          assert result["outcome"] == "rejected" and result["confidence"] == "exact", result
+          PY
+
   # Run the suite against pinned SQLite versions to lock in WAL +
   # busy_timeout assumptions. Uses system Python (dynamically linked
   # against libsqlite3) plus LD_PRELOAD to swap the loaded library;

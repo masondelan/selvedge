@@ -140,6 +140,57 @@ def changeset_payload(storage: SelvedgeStorage, changeset_id: str) -> list[dict]
     return events
 
 
+def prior_attempts_report(
+    storage: SelvedgeStorage,
+    *,
+    entity_path: str = "",
+    description: str = "",
+    fuzzy: str = "",
+    min_confidence: str = "proximity_high",
+    window_minutes: int = 10080,
+    limit: int = 20,
+) -> dict:
+    """Return the versioned recall report, including metadata on empty queries.
+
+    Query metadata never changes stored event ``metadata``. ``attempts`` holds
+    actual events only, with the legacy row keys; warnings belong to the query.
+    An intact chain is not a completeness or correctness claim.
+    """
+    from .recall_integrity import check_recall_integrity, integrity_notice
+
+    with storage._read_snapshot() as snapshot:
+        rows, notices = _prior_attempts_rows(
+            snapshot, entity_path=entity_path, description=description,
+            fuzzy=fuzzy, min_confidence=min_confidence,
+            window_minutes=window_minutes, limit=limit,
+        )
+        with snapshot._session() as conn:
+            integrity = check_recall_integrity(conn)
+
+    notice = integrity_notice(integrity)
+    if notice:
+        notices.append(notice)
+    # The legacy list preserves primary results before optional fuzzy results.
+    # Reports have one global limit and a deterministic newest-first order.
+    by_id: dict[str, dict] = {}
+    for row in rows:
+        if row.get("match_type") != "note":
+            by_id.setdefault(row["id"], row)
+    attempts = sorted(
+        by_id.values(), key=lambda row: (row["timestamp"], row["id"]), reverse=True,
+    )[:limit]
+    for row in attempts:
+        if notice:
+            row["note"] = "; ".join(filter(None, (row.get("note", ""), notice)))
+    return {
+        "format": "selvedge.prior-attempts/1",
+        "attempts": attempts,
+        "integrity": integrity,
+        "query_status": "matched" if attempts else "no_match",
+        "warnings": notices,
+    }
+
+
 def prior_attempts_payload(
     storage: SelvedgeStorage,
     *,
@@ -150,20 +201,30 @@ def prior_attempts_payload(
     window_minutes: int = 10080,
     limit: int = 20,
 ) -> tuple[list[dict], list[str]]:
-    """Prior attempts for an entity or description, optionally fuzzy-expanded.
+    """Return legacy rows without a chain check, in one pinned read snapshot.
 
-    Returns ``(rows, notices)``. ``rows`` is the list BOTH surfaces emit
-    verbatim; ``notices`` are human-facing lines the CLI prints to stderr and
-    the MCP tool ignores (the rows already carry the same information in their
-    ``note`` field).
-
-    Every row carries a ``note`` key, empty on a normal row. The fallback used
-    to be a bare ``{"note": ...}`` element with no other keys, so the obvious
-    loop — ``for r in results: r["entity_path"]`` — raised ``KeyError`` on the
-    first element whenever the optional ``[semantic]`` extra was absent, which
-    is every default install. A row that doesn't match the shape of its
-    siblings is worse than no row.
+    A clean miss is an empty list. An explicitly requested fuzzy lookup can
+    still return the existing fallback note. Request report-v1 for integrity.
     """
+    with storage._read_snapshot() as snapshot:
+        return _prior_attempts_rows(
+            snapshot, entity_path=entity_path, description=description,
+            fuzzy=fuzzy, min_confidence=min_confidence,
+            window_minutes=window_minutes, limit=limit,
+        )
+
+
+def _prior_attempts_rows(
+    storage: SelvedgeStorage,
+    *,
+    entity_path: str,
+    description: str,
+    fuzzy: str,
+    min_confidence: str,
+    window_minutes: int,
+    limit: int,
+) -> tuple[list[dict], list[str]]:
+    """Collect attempts and fuzzy notices through the caller's pinned view."""
     rows: list[dict] = []
     notices: list[str] = []
 

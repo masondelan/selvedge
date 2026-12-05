@@ -8,6 +8,29 @@ Selvedge uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.20]
+
+### Fixed
+- Recall standalone explicit reverts, including Git imports whose original
+  attempt was never recorded locally. Preserve the source ID and rationale,
+  exact confidence, pairing without duplicate closing rows, and targeted
+  supersession without reopening sibling verdicts.
+- Keep fuzzy lookup reads on the recall snapshot and avoid creating an
+  embeddings table when an index is missing, including read-only stores.
+
+### Added
+- Bounded prior-attempts integrity checks shared by CLI and MCP. The opt-in
+  CLI `--json-report` and MCP `output_format="report-v1"` expose a versioned
+  report with query status, event-only attempts, integrity and warnings.
+  Default CLI and MCP recall preserve legacy row keys and clean no-match
+  `[]` without verifying the chain. Explicit reports retain diagnostics even
+  on a no-match. Source event `metadata` is unchanged. See
+  `docs/recall-output.md` for the explicit contract.
+
+### Changed
+- Require MCP SDK 1.21.1 or later in the 1.x series; 2.x is still excluded.
+  Update any environment pin below 1.21.1 before upgrading Selvedge.
+
 ## [0.3.19]
 
 ### Added

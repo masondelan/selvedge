@@ -857,9 +857,8 @@ def prior_attempts(
     revision; current_status describes the entity. match_type is exact,
     substring or fuzzy, with similarity for fuzzy matches.
 
-    Default rows preserve legacy keys. Failed/unknown integrity adds a note;
-    a no-match carries a shaped note because MCP has no query stderr. Clean
-    no-match is []. Fuzzy fallback also has a note row.
+    Default rows preserve legacy keys and do not check chain integrity.
+    Clean no-match is []. Explicit fuzzy fallback can include a note row.
 
     output_format="report-v1" returns format="selvedge.prior-attempts/1",
     event-only attempts, query_status (matched/no_match), warnings and

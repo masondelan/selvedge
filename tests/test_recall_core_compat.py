@@ -115,19 +115,15 @@ class RecallCoreCompatibility(unittest.TestCase):
             with self.subTest(status=status):
                 outcome = {"table_present": True, "records": 2, "intact": False}
                 with patch.object(chain, "verify_chain", return_value=outcome,
-                                  side_effect=RuntimeError("mock unavailable") if status == "unknown" else None):
+                                  side_effect=RuntimeError("mock unavailable") if status == "unknown" else None
+                                  ) as verifier:
                     report = prior_attempts_report(self.store, entity_path="missing")
                     self.assertEqual(report["attempts"], [])
                     self.assertEqual(report["integrity"]["status"], status)
                     self.assertTrue(report["warnings"])
-                    rows, warnings = prior_attempts_payload(self.store, entity_path="missing",
-                                                           include_empty_notice=False)
-                    self.assertEqual(rows, [])
-                    self.assertTrue(warnings)
-                    mcp_rows, _ = prior_attempts_payload(self.store, entity_path="missing")
-                    self.assertEqual(len(mcp_rows), 1)
-                    self.assertEqual(mcp_rows[0]["match_type"], "note")
-                    self.assertEqual(set(mcp_rows[0]), _LEGACY_KEYS)
+                    verifier.reset_mock()
+                    self.assertEqual(prior_attempts_payload(self.store, entity_path="missing"), ([], []))
+                    verifier.assert_not_called()
 
     def test_fuzzy_no_index_is_read_only_and_query_warning(self):
         self.record()

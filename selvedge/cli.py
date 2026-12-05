@@ -1154,8 +1154,9 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
     \b
     A thin presenter over the same store the `prior_attempts` MCP tool reads,
     with shared recall semantics. --json preserves the legacy row keys and
-    empty list; integrity warnings go to stderr. --json-report opts into a
-    versioned envelope with query metadata. Pass an ENTITY (exact, with `.`-prefix matching) OR
+    empty list without a chain check. --json-report opts into a versioned
+    envelope with integrity and query metadata. Pass an ENTITY (exact, with
+    `.`-prefix matching) OR
     --description for free-text mode; ENTITY wins if both are given.
     --fuzzy adds semantically similar records on top of either, clearly
     labeled (match_type="fuzzy" with a similarity score).
@@ -1205,7 +1206,6 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
         rows, notices = prior_attempts_payload(
             storage, entity_path=entity, description=description, fuzzy=fuzzy,
             min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
-            include_empty_notice=False,
         )
     for notice in notices:
         from rich.markup import escape

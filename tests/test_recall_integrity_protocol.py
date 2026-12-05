@@ -172,23 +172,19 @@ async def test_large_valid_store_reports_unknown_over_stdio(server_params, has_m
             report = _report(await session.call_tool("prior_attempts", arguments={
                 "entity_path": entity, "output_format": "report-v1",
             }), matched=has_match, status="unknown", reason="budget_exceeded")
-    assert len(rows) == 1
-    assert "Integrity unknown" in rows[0]["note"]
     assert any("Integrity unknown" in warning for warning in report["warnings"])
     if has_match:
-        assert report["attempts"] == rows
+        assert len(rows) == 1
+        assert rows[0]["note"] == ""
+        assert "Integrity unknown" in report["attempts"][0]["note"]
+        assert report["attempts"] == [dict(rows[0], note=report["attempts"][0]["note"])]
         assert rows[0]["id"] == event.id
         assert rows[0]["outcome"] == "reverted"
         assert rows[0]["reasoning"] == event.reasoning
         assert rows[0]["metadata"] == SOURCE_METADATA
     else:
-        assert rows[0]["id"] == rows[0]["entity_path"] == ""
-        assert rows[0]["match_type"] == "note"
-        assert rows[0]["metadata"] == {}
-        assert report["attempts"] == []
-    cli_rows, stderr = _cli_json(entity, "--json")
-    assert cli_rows == (rows if has_match else [])
-    assert "Integrity unknown" in stderr
+        assert rows == report["attempts"] == []
+    assert _cli_json(entity, "--json") == (rows, "")
     cli_report, stderr = _cli_json(entity, "--json-report")
     assert cli_report == report
     assert "Integrity unknown" in stderr
@@ -225,27 +221,61 @@ async def test_mocked_verifier_failure_is_visible_over_stdio(server_params, monk
             report = _report(await session.call_tool("prior_attempts", arguments={
                 "entity_path": entity, "output_format": "report-v1",
             }), matched=has_match, status="failed", reason="chain_check_failed")
-    assert len(rows) == 1
-    row = rows[0]
-    assert "Integrity check failed" in row["note"]
     assert any("Integrity check failed" in warning for warning in report["warnings"])
     if has_match:
-        assert report["attempts"] == rows
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["note"] == ""
+        assert "Integrity check failed" in report["attempts"][0]["note"]
+        assert report["attempts"] == [dict(row, note=report["attempts"][0]["note"])]
         assert row["id"] == event.id
         assert row["reasoning"] == event.reasoning
         assert row["outcome"] == "reverted"
         assert row["confidence"] == "exact"
         assert row["metadata"] == SOURCE_METADATA
     else:
-        assert row["id"] == row["entity_path"] == row["confidence"] == ""
-        assert row["match_type"] == "note"
-        assert row["metadata"] == {}
-        assert report["attempts"] == []
+        assert rows == report["attempts"] == []
     monkeypatch.setattr(chain, "verify_chain", lambda conn: dict(failure))
-    cli_rows, stderr = _cli_json(entity, "--json")
-    assert cli_rows == (rows if has_match else [])
-    assert "Integrity check failed" in stderr
+    assert _cli_json(entity, "--json") == (rows, "")
     cli_report, stderr = _cli_json(entity, "--json-report")
     assert cli_report == report
     assert "Integrity check failed" in stderr
     assert storage.get_history() == before
+
+
+@pytest.mark.asyncio
+async def test_versioned_fuzzy_report_has_global_limit_and_newest_order(server_params):
+    """The real fallback still appends for legacy rows, but not for reports."""
+    older = ChangeEvent(
+        entity_path="protocol.alpha", timestamp="2026-11-01T00:00:00Z",
+        change_type="reject", reasoning="alpha",
+    )
+    newer = ChangeEvent(
+        entity_path="protocol.beta", timestamp="2026-11-02T00:00:00Z",
+        change_type="reject", reasoning="beta needle",
+    )
+    SelvedgeStorage(server_params.env["SELVEDGE_DB"]).log_event_batch([older, newer])
+    # No semantic index is present and the fuzzy fallback is the regular
+    # substring lookup. Use stable paths to keep this offline.
+    args = {"entity_path": older.entity_path, "fuzzy": "needle", "limit": 1}
+    async with stdio_client(server_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            rows = _legacy_rows(await session.call_tool("prior_attempts", arguments=args))
+            assert [row["id"] for row in rows] == ["", older.id, newer.id]
+            assert rows[0]["match_type"] == "note"
+            report = _report(await session.call_tool("prior_attempts", arguments={
+                **args, "output_format": "report-v1",
+            }), matched=True, status="intact", reason="checked")
+            assert [row["id"] for row in report["attempts"]] == [newer.id]
+            assert any("fuzzy matching unavailable" in warning for warning in report["warnings"])
+            uncapped = _report(await session.call_tool("prior_attempts", arguments={
+                **args, "limit": 2, "output_format": "report-v1",
+            }), matched=True, status="intact", reason="checked")
+            assert [row["id"] for row in uncapped["attempts"]] == [newer.id, older.id]
+
+    cli_result = CliRunner().invoke(cli, [
+        "prior-attempts", older.entity_path, "--fuzzy", "needle", "--limit", "1", "--json-report",
+    ])
+    assert cli_result.exit_code == 0, cli_result.output
+    assert json.loads(cli_result.stdout) == report

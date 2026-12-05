@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from time import sleep
 from unittest.mock import Mock
 
 import pytest
@@ -54,36 +55,41 @@ def test_clean_recall_preserves_data_and_empty_shape(store):
 
 
 @pytest.mark.parametrize("empty", [False, True])
-def test_failed_check_surfaces_identically_in_cli_and_mcp(store, monkeypatch, empty):
+def test_failed_check_is_report_only_in_cli_and_mcp(store, monkeypatch, empty):
     import selvedge.server as srv
 
     event = None if empty else _record(store)
     monkeypatch.setattr(srv, "_storage", store)
-    monkeypatch.setattr(chain, "verify_chain", Mock(return_value={
-        "table_present": True, "records": 2, "intact": False,
-    }))
+    verifier = Mock(return_value={"table_present": True, "records": 2, "intact": False})
+    monkeypatch.setattr(chain, "verify_chain", verifier)
     rows = srv.prior_attempts(entity_path=ENTITY)
     result = CliRunner().invoke(cli, ["prior-attempts", ENTITY, "--json"])
     assert result.exit_code == 0, result.output
-    assert json.loads(result.stdout) == ([] if empty else rows)
-    report = srv.prior_attempts(entity_path=ENTITY, output_format="report-v1")
-    assert "Integrity check failed" in result.stderr
-    assert "fuzzy unavailable" not in result.stderr
-    assert len(rows) == 1
-    assert report["integrity"]["status"] == "failed"
-    assert "Integrity check failed" in rows[0]["note"]
-    assert rows[0]["id"] == (event.id if event else "")
+    assert json.loads(result.stdout) == rows
+    assert result.stderr == ""
     if empty:
-        assert rows[0]["match_type"] == "note"
-        assert rows[0]["entity_path"] == ""
-        assert rows[0]["confidence"] == ""
+        assert rows == []
     else:
+        assert len(rows) == 1
+        assert rows[0]["id"] == event.id
         assert rows[0]["reasoning"] == REASON
         assert rows[0]["confidence"] == "exact"
+        assert rows[0]["note"] == ""
     text = CliRunner().invoke(cli, ["prior-attempts", ENTITY])
     assert text.exit_code == 0
-    assert "Integrity check failed" in text.stderr
+    assert text.stderr == ""
     assert ("No prior attempts" if empty else "reverted:") in text.stdout
+    verifier.assert_not_called()
+
+    report = srv.prior_attempts(entity_path=ENTITY, output_format="report-v1")
+    assert report["integrity"]["status"] == "failed"
+    assert "Integrity check failed" in report["warnings"][0]
+    if empty:
+        assert report["attempts"] == []
+    else:
+        assert report["attempts"][0]["id"] == event.id
+        assert "Integrity check failed" in report["attempts"][0]["note"]
+    verifier.assert_called_once()
 
 
 @pytest.mark.parametrize("exc", [sqlite3.OperationalError("busy"), ValueError("unavailable"),
@@ -133,7 +139,7 @@ def test_input_caps_skip_full_verifier(store, monkeypatch, limit_name, value):
     verifier.assert_not_called()
 
 
-def test_time_budget_and_sql_interrupt_restore_connection(store, monkeypatch):
+def test_sql_work_budget_and_interrupt_restore_connection(store, monkeypatch):
     store.log_event_batch([ChangeEvent(entity_path=f"item.{i}", change_type="reject")
                            for i in range(50)])
     monkeypatch.setattr(recall_integrity, "MAX_SQL_STEPS", 0)
@@ -141,9 +147,21 @@ def test_time_budget_and_sql_interrupt_restore_connection(store, monkeypatch):
         assert recall_integrity.check_recall_integrity(conn)["reason"] == "budget_exceeded"
         # The check's progress handler has been cleared, even on interruption.
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 50
-    monkeypatch.setattr(recall_integrity, "MAX_SQL_STEPS", 2_000_000)
-    monkeypatch.setattr(recall_integrity, "MAX_SECONDS", 0)
-    assert _check(store)["reason"] == "budget_exceeded"
+
+
+def test_completed_check_is_not_downgraded_by_elapsed_time(store, monkeypatch):
+    _record(store)
+    original = chain.verify_chain
+
+    def slow_complete(conn):
+        result = original(conn)
+        sleep(0.12)  # Longer than the former best-effort 100 ms deadline.
+        return result
+
+    monkeypatch.setattr(chain, "verify_chain", slow_complete)
+    assert _check(store) == {
+        "status": "intact", "scope": "local_chain_snapshot", "reason": "checked",
+    }
 
 
 def test_real_legacy_schema_without_chain_is_unknown(tmp_path):
@@ -250,9 +268,9 @@ def test_read_only_fuzzy_fallback_has_no_writes_and_keeps_integrity_notice(store
     assert len(rows) == 1 and rows[0]["match_type"] == "note"
     assert "fuzzy matching unavailable" in rows[0]["note"]
     assert report["integrity"]["status"] == ("failed" if failed else "intact")
-    if failed:
-        assert "Integrity check failed" in rows[0]["note"]
-        assert len(notices) == 2
+    assert len(notices) == 1
+    assert "Integrity check failed" not in rows[0]["note"]
+    assert len(report["warnings"]) == (2 if failed else 1)
     assert store.db_path.read_bytes() == before
     with reader._session() as conn:
         assert conn.execute(

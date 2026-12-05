@@ -78,7 +78,7 @@ list. Opt into `--json-report` or MCP `output_format="report-v1"` for explicit
 query status, warnings and a bounded integrity check of the same read snapshot.
 An intact local chain does not prove correctness or complete history. Unknown
 checks preserve recalled evidence. See the [output contract](docs/recall-output.md)
-for MCP's uncertain-empty note, field definitions and work limits.
+for field definitions and work limits.
 
 No new runtime dependencies, migrations, tools or external services. Python 3.10
 compatibility remains in this patch; use supported Python 3.11–3.14 for new
@@ -521,21 +521,21 @@ rationale remain available for a targeted `supersede`.
 
 For strict existing CLI clients, `prior-attempts --json` retains the v0.3.19
 list and row keys, including `[]` when no attempt matches. It does not insert
-query metadata into the event's stored `metadata`. Integrity warnings go to
-stderr and the existing row `note` field when an attempt is returned.
+query metadata into the event's stored `metadata`. Default CLI and MCP
+recall do not check chain integrity.
 
 Use `prior-attempts --json-report` or MCP `prior_attempts(output_format="report-v1")`
 for an explicit, versioned report with `attempts`, `query_status`, `integrity`,
 and `warnings`, even on an empty query. These two report forms are identical;
-`attempts` contains actual events only. Default MCP rows retain the same keys,
-but failed/unknown no-match queries include a shaped note because MCP has no
-query stderr. The existing optional fuzzy fallback note stays on both row
-surfaces. CLI `--json` and `--json-report` are mutually exclusive.
+`attempts` contains actual events only. Report diagnostics appear in
+`warnings` and may also appear in returned event notes and CLI stderr.
+The existing optional fuzzy fallback note stays on both legacy row surfaces.
+CLI `--json` and `--json-report` are mutually exclusive.
 
 The bounded integrity check uses the same SQLite snapshot as recall and reports
 `intact`, `failed`, or `unknown`, scoped to `local_chain_snapshot`. It examines
 at most 1,000 events and 1,000 chain records (including boundaries), with an
-8 MiB content cap, a SQL work cap, and a best-effort 100 ms time budget.
+8 MiB content cap and a SQLite VM work cap.
 Unavailable/partial chains, larger stores and check errors remain unknown.
 An intact chain does not prove correctness, identity, authenticity or complete
 history. `confidence: "exact"` describes recorded provenance; no-match is not

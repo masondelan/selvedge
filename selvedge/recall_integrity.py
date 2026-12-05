@@ -10,16 +10,14 @@ semantic similarity are outside the protected core.
 from __future__ import annotations
 
 import sqlite3
-from time import monotonic
 
 from . import chain
 
 # Hard input caps before loading chain details or hashing event contents.
 MAX_RECORDS = 1000
 MAX_BYTES = 8 * 1024 * 1024
-# Best-effort CPU/SQL budget, not a wall-clock deadline: Python hashing and
-# JSON parsing cannot be preempted. The row/byte caps bound that work instead.
-MAX_SECONDS = 0.1
+# SQLite VM work is bounded separately from Python parsing/hashing, which
+# is bounded by the input caps above. Checked status does not depend on time.
 MAX_SQL_STEPS = 2_000_000
 
 
@@ -61,14 +59,13 @@ def check_recall_integrity(conn: sqlite3.Connection) -> dict[str, str]:
     if not conn.in_transaction:
         return _signal("unknown", "snapshot_required")
 
-    deadline = monotonic() + MAX_SECONDS
     steps = 0
     exhausted = False
 
     def stop() -> int:
         nonlocal steps, exhausted
         steps += 1000
-        exhausted = steps > MAX_SQL_STEPS or monotonic() >= deadline
+        exhausted = steps > MAX_SQL_STEPS
         return int(exhausted)
 
     conn.set_progress_handler(stop, 1000)
@@ -97,8 +94,6 @@ def check_recall_integrity(conn: sqlite3.Connection) -> dict[str, str]:
         coverage = chain.chain_coverage(conn)
         if not coverage["genesis_present"] or coverage["unchained"]:
             return _signal("unknown", "incomplete_coverage")
-        if monotonic() >= deadline:
-            return _signal("unknown", "budget_exceeded")
         return _signal("intact", "checked")
     except Exception:
         # Verification is a defensive adjunct to recall. Never turn an

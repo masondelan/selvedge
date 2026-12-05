@@ -149,45 +149,25 @@ def test_uncertain_report_keeps_evidence_and_query_metadata_separate(
     assert store.get_blame(ENTITY)["metadata"] == SOURCE_METADATA
 
 
-@pytest.mark.parametrize("status,warning", [
-    ("failed", "Integrity check failed"), ("unknown", "Integrity unknown"),
-])
-def test_uncertain_legacy_match_keeps_fields_ids_and_cli_mcp_parity(
-    recorded, monkeypatch, status, warning,
-):
+@pytest.mark.parametrize("matched", [False, True])
+def test_default_rows_do_not_call_integrity_checker(recorded, monkeypatch, matched):
     import selvedge.server as srv
 
     _, event = recorded
-    _set_uncertain_check(monkeypatch, status)
-    rows, output = _invoke_json(ENTITY, "--json")
-    assert len(rows) == 1
-    _assert_source_row(rows[0], event)
-    assert warning in rows[0]["note"]
-    assert warning in output.stderr
-    assert rows == srv.prior_attempts(entity_path=ENTITY)
-
-
-@pytest.mark.parametrize("status,warning", [
-    ("failed", "Integrity check failed"), ("unknown", "Integrity unknown"),
-])
-def test_uncertain_empty_legacy_cli_stays_empty_while_mcp_keeps_diagnostic(
-    recorded, monkeypatch, status, warning,
-):
-    import selvedge.server as srv
-
-    _set_uncertain_check(monkeypatch, status)
-    rows, output = _invoke_json("report.missing", "--json")
-    assert rows == []
-    assert warning in output.stderr
-    # MCP has no CLI stderr channel: this is the documented no-match exception.
-    mcp_rows = srv.prior_attempts(entity_path="report.missing")
-    assert len(mcp_rows) == 1
-    note = mcp_rows[0]
-    assert set(note) == LEGACY_ROW_KEYS
-    assert note["match_type"] == "note"
-    assert note["id"] == note["entity_path"] == note["confidence"] == ""
-    assert note["metadata"] == {}
-    assert warning in note["note"]
+    checker = Mock(side_effect=AssertionError("default lookup must not verify"))
+    monkeypatch.setattr(recall_integrity, "check_recall_integrity", checker)
+    entity = ENTITY if matched else "report.missing"
+    rows, output = _invoke_json(entity, "--json")
+    assert output.stderr == ""
+    assert rows == srv.prior_attempts(entity_path=entity)
+    assert rows == srv.prior_attempts(entity_path=entity, output_format="rows")
+    if matched:
+        assert len(rows) == 1
+        _assert_source_row(rows[0], event)
+        assert rows[0]["note"] == ""
+    else:
+        assert rows == []
+    checker.assert_not_called()
 
 
 @pytest.mark.parametrize("matched", [False, True])

@@ -170,7 +170,15 @@ def prior_attempts_report(
     notice = integrity_notice(integrity)
     if notice:
         notices.append(notice)
-    attempts = [row for row in rows if row.get("match_type") != "note"]
+    # The legacy list preserves primary results before optional fuzzy results.
+    # Reports have one global limit and a deterministic newest-first order.
+    by_id: dict[str, dict] = {}
+    for row in rows:
+        if row.get("match_type") != "note":
+            by_id.setdefault(row["id"], row)
+    attempts = sorted(
+        by_id.values(), key=lambda row: (row["timestamp"], row["id"]), reverse=True,
+    )[:limit]
     for row in attempts:
         if notice:
             row["note"] = "; ".join(filter(None, (row.get("note", ""), notice)))
@@ -192,25 +200,18 @@ def prior_attempts_payload(
     min_confidence: str = "proximity_high",
     window_minutes: int = 10080,
     limit: int = 20,
-    include_empty_notice: bool = True,
 ) -> tuple[list[dict], list[str]]:
-    """Return legacy-shaped rows and notices from one bounded recall report.
+    """Return legacy rows without a chain check, in one pinned read snapshot.
 
-    Default CLI JSON keeps no-match as [] and sends notices to stderr. MCP
-    has no query stderr: its failed/unknown no-match carries a shaped note.
-    The existing opt-in fuzzy fallback note remains on both row surfaces.
-    Use report-v1 for explicit query metadata and actual-event-only arrays.
+    A clean miss is an empty list. An explicitly requested fuzzy lookup can
+    still return the existing fallback note. Request report-v1 for integrity.
     """
-    report = prior_attempts_report(
-        storage, entity_path=entity_path, description=description, fuzzy=fuzzy,
-        min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
-    )
-    rows = report["attempts"]
-    notices = report["warnings"]
-    fuzzy_notice = any(n.startswith("fuzzy matching unavailable") for n in notices)
-    if fuzzy_notice or (include_empty_notice and not rows and notices):
-        rows = [_fallback_note_row("; ".join(notices)), *rows]
-    return rows, notices
+    with storage._read_snapshot() as snapshot:
+        return _prior_attempts_rows(
+            snapshot, entity_path=entity_path, description=description,
+            fuzzy=fuzzy, min_confidence=min_confidence,
+            window_minutes=window_minutes, limit=limit,
+        )
 
 
 def _prior_attempts_rows(

@@ -22,10 +22,10 @@ Selvedge uses [semantic versioning](https://semver.org/).
 - Bounded prior-attempts integrity checks shared by CLI and MCP. The opt-in
   CLI `--json-report` and MCP `output_format="report-v1"` expose a versioned
   report with query status, event-only attempts, integrity and warnings.
-  Ordinary CLI `--json` preserves legacy row keys and no-match `[]`; warnings
-  use stderr and existing row notes. MCP's ordinary uncertain no-match keeps
-  a shaped note so the diagnostic remains visible. Source event `metadata`
-  is unchanged. See `docs/recall-output.md` for the explicit contract.
+  Default CLI and MCP recall preserve legacy row keys and clean no-match
+  `[]` without verifying the chain. Explicit reports retain diagnostics even
+  on a no-match. Source event `metadata` is unchanged. See
+  `docs/recall-output.md` for the explicit contract.
 
 ### Changed
 - Require MCP SDK 1.21.1 or later in the 1.x series; 2.x is still excluded.

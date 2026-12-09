@@ -31,14 +31,14 @@ def main() -> None:
     else:
         binary = shutil.which(args.selvedge)
         if not binary:
-            p.error("released Selvedge 0.3.19 not available; plain mode requires no dependencies")
+            p.error("released Selvedge 0.3.19 or 0.3.20 not available; plain mode requires no dependencies")
         db = out / "memory" / "decisions.sqlite3"
         db.parent.mkdir()
         env = dict(os.environ, SELVEDGE_DB=str(db), SELVEDGE_NO_TELEMETRY="1", SELVEDGE_NO_UPDATE_CHECK="1")
         def call(*cmd: str) -> str:
             return subprocess.run([binary, *cmd], cwd=workspace, env=env, text=True, capture_output=True, check=True).stdout
-        if call("--version").strip() != "selvedge, version 0.3.19":
-            p.error("this sample is verified with Selvedge 0.3.19")
+        if call("--version").strip() not in {"selvedge, version 0.3.19", "selvedge, version 0.3.20"}:
+            p.error("this sample is verified with Selvedge 0.3.19 or 0.3.20")
         entity = config["entity"]
         for history in config["history"][:2]:
             command = ["log", entity, history["kind"], "--entity-type", "file", "-r", history["reason"]]

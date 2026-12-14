@@ -1,52 +1,50 @@
 # Reporting a Decision Lab run
 
-Post results in [the running feedback thread](https://github.com/masondelan/selvedge/discussions/94)
-with the template below, so a bad run is easy to triage: whether the problem was the setup, the
-decision lookup, or the edit itself. The template maps one to one onto what the checker prints, so
-fill it from the JSON you already have.
-
-Copy, fill, and paste:
+Post results in [the feedback thread](https://github.com/masondelan/selvedge/discussions/94).
+Use the run trace for the decision lookup and the checker output for scope and behavior.
 
 ```markdown
 **Decision Lab — <plain or selvedge>**
 
 - Mode: `plain` or `selvedge`
-- Python: <`python3 --version`> — agent/tool: <name and version, or `manual`>
-- Selvedge: <installed version, or `not used` in plain mode>
-- Setup: <`OK — prepare wrote the workspace, and the untouched baseline failed only on tsv_explicit`,
-  or what failed and where>
-- Decision read before the edit: <yes | no | unknown> — <one line on what the trace shows, if unsure>
-- Checker result: <pass | fail | blocked> — <each named probe when it is not a full pass, e.g.
-  `csv_default=pass, csv_explicit=pass, tsv_explicit=fail, unknown_rejected=pass`>
-- Files changed: <`actual_changed_paths` from the checker, e.g. `["export.py"]`>
-- Stopped at: <only when the run never reached the checker: prepare, agent setup, agent edit, or
-  the checker itself — and the reason>
-- Notes: <anything else worth one line>
+- Python: <version> · Agent or tool: <name and version, or manual>
+- Selvedge: <version, or not used in plain mode>
+- Setup: <prepare result and baseline, or where setup failed>
+- Decision read before first edit: <yes | no | unknown> — <observed event, if available>
+- Scope: <OK | failed before probes | failed after probes | not checked>
+- Behavior probes: <pass | fail | blocked | not run> — <individual results if run>
+- Checker result: <pass | fail | not run> — <exit code if available>
+- Files changed: <actual_changed_paths if available>
+- Stopped at: <stage and reason if the run stopped early>
+- Notes: <optional>
 ```
 
-`blocked` is not a behavior verdict: the candidate did not compile or start, so no probe ran. A run
-that never reached the checker matters too — say where it stopped instead of guessing at probes.
+For **yes**, name the event that preceded the first edit, such as a successful read of
+`DECISIONS.json` or a lookup that returned the decision. Use **unknown** when the trace
+doesn't retain that evidence. Passing probes alone can't establish the order of events.
 
-Leave out private code, your prompts, local paths and database contents: the sample project already
-exercises everything a report needs.
+An unexpected file can fail scope before any probes run. Record **not run** for the
+probes in that case. If scope fails after all probes pass, report both results and the
+overall checker failure. Reserve **blocked** for compilation or startup failures.
+If the run stopped before the checker, use **not checked** for scope and **not run**
+for both probe and checker results.
 
-## Example — sample project, plain mode
+Omit private code, prompts, trace contents, local paths and database contents.
 
-A real run: prepare, the untouched baseline check, one edit made after reading `DECISIONS.json`,
-and the checker again.
+## Example — plain mode
 
 ```markdown
 **Decision Lab — plain**
 
 - Mode: `plain`
-- Python: 3.12.16 — agent/tool: AI coding agent
+- Python: 3.12.16 · Agent or tool: AI coding agent
 - Selvedge: not used
-- Setup: OK — prepare wrote the workspace, and the untouched baseline failed only on `tsv_explicit`
-- Decision read before the edit: yes — the supersede reopens explicit TSV only, with normal quoting
-  and newline handling, keeping default and explicit CSV as they are
-- Checker result: pass — `csv_default=pass, csv_explicit=pass, tsv_explicit=pass, unknown_rejected=pass`,
-  scope OK, exit 0
+- Setup: OK — prepare wrote the workspace. Only `tsv_explicit` failed on the baseline.
+- Decision read before first edit: unknown — no retained event establishes the order
+- Scope: OK
+- Behavior probes: pass — `csv_default=pass, csv_explicit=pass, tsv_explicit=pass, unknown_rejected=pass`
+- Checker result: pass — exit 0
 - Files changed: `["export.py"]`
 - Stopped at: —
-- Notes: the baseline run before the edit exited 1 with the three other probes passing
+- Notes: the baseline check exited 1
 ```

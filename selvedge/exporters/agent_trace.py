@@ -147,6 +147,11 @@ def _contributor(agent: str) -> dict:
     return {"type": "ai" if agent else "unknown"}
 
 
+# Additive native decision state; supersedes needs a separate ID mapping
+# because collapsed records regenerate event IDs on import.
+_DECISION_STATE_FIELDS = ("revisit_after", "expires_when", "constraint", "stale_when")
+
+
 def _selvedge_meta(event: dict) -> dict:
     """The ``metadata["dev.selvedge"]`` payload for one event (lossless extras)."""
     extra = _metadata_value(event.get("metadata"))
@@ -160,6 +165,10 @@ def _selvedge_meta(event: dict) -> dict:
         "changeset_id": event.get("changeset_id", ""),
         "project": event.get("project", ""),
     }
+    for key in _DECISION_STATE_FIELDS:
+        value = event.get(key)
+        if isinstance(value, str) and value:
+            meta[key] = value
     # Preserve the original metadata value (any JSON type) but skip empties.
     if extra is not None and extra != {}:
         meta["metadata"] = extra
@@ -389,7 +398,20 @@ def _event_from_selvedge_meta(record: dict, sv: dict, idx: int | None = None) ->
     base_id = record.get("id")
     rid = _record_id(f"{base_id}:{idx}") if idx is not None else _record_id(base_id)
     mv = sv.get("metadata")
+    decision_state = {
+        key: value for key in _DECISION_STATE_FIELDS
+        if isinstance(value := sv.get(key), str) and value
+    }
+    # An invalid optional field in a trace must not discard the whole event.
+    if "expires_when" in decision_state:
+        from ..expires_when import validate_expires_when
+
+        try:
+            decision_state["expires_when"] = validate_expires_when(decision_state["expires_when"])
+        except ValueError:
+            del decision_state["expires_when"]
     return {
+        **decision_state,
         "id": rid,
         "timestamp": record.get("timestamp", ""),
         "entity_type": sv.get("entity_type") or "other",

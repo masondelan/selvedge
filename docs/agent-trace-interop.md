@@ -13,6 +13,16 @@ maintainer.
 > predated the published spec. `selvedge/exporters/agent_trace.py` is the
 > source of truth; the corrected wire format and mapping table follow.*
 
+**Round-trip scope in 0.3.20:** Selvedge-generated Agent Trace records preserve
+entity, change type, reasoning, and other mapped attribution fields, plus
+custom event metadata when present. They are not a complete decision backup.
+The [0.3.20 serializer](https://github.com/masondelan/selvedge/blob/v0.3.20/selvedge/exporters/agent_trace.py#L133-L149)
+and [import mapping](https://github.com/masondelan/selvedge/blob/v0.3.20/selvedge/exporters/agent_trace.py#L348-L402)
+do not carry the top-level event fields `revisit_after`, `stale_when`,
+`expires_when`, `constraint`, or `supersedes`, including in session-collapsed
+traces. The `supersede` change type is separate from its target link. A
+same-named custom metadata key is not restored as a top-level event field.
+
 ## Status note — 2026-08-10: the upstream repo is gone
 
 `https://github.com/cursor/agent-trace` returns **HTTP 404**. Confirmed twice
@@ -195,8 +205,8 @@ Agent Trace's `files[]` array doesn't model these natively. Two options:
    Some AT consumers may treat it as a file and choke; others will pass
    through fine.
 
-**Decision: option 1.** Lossless for Selvedge readers, valid for AT readers,
-no surprise. Documented in the export's preamble.
+**Decision: option 1.** Preserve non-file entity identities for Selvedge
+readers without inventing file paths for Agent Trace readers.
 
 ### Multiple events per file
 
@@ -278,7 +288,7 @@ A new `tests/test_agent_trace_export.py`:
    (No "official validator" was ever published — see *Corrections* above; the
    upstream repo described only a `reference/` directory.)
 3. Non-file entity preservation: a `users.email` ChangeEvent → AT export →
-   AT import → ChangeEvent should equal the original by every field.
+   AT import should preserve the entity identity and mapped fields.
 4. Multi-event session: 5 events sharing a `session_id` collapse correctly
    under `--collapse-by-session` and stay separate without it.
 5. Reasoning quality: empty / weak reasoning passes through to
@@ -410,7 +420,7 @@ ownership.
 
 **Cost of changing the key later: it is a wire-format break.** Any third-party
 consumer keying off `metadata["dev.selvedge"]` breaks, and so does our own
-lossless round-trip — `selvedge import --format agent-trace` recovers entity,
+round-trip for mapped fields — `selvedge import --format agent-trace` recovers entity,
 change type, and reasoning from that exact key. Every Agent Trace file exported
 by Selvedge since 2026-06-22 carries it. A rename would need a deprecation
 window in which the importer reads both keys and the exporter writes only the

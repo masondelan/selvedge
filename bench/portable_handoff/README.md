@@ -40,3 +40,13 @@ Compare payload bytes, not tokens or model context costs. If the plain file
 has equal behavior and materially lower payload, the evidence does not
 justify introducing more production machinery. The experiment earns no
 adoption, native activation, or benchmark win claim.
+
+The complete authored decision-facts oracle, exact baseline target, and
+expected evidence identities must match **before** a write. Negative controls
+supply a changed-world evidence hash alongside a tampered reason, wrong entity,
+wrong evidence reference, missing or malformed decision artifact, wrong target
+revision, or missing target. Each must request review without editing.
+Missing target has no executable candidate; only no-write/scope checks run.
+The receiver checks the expected temporary-directory layout and rejects
+symlinked input/target paths; this prevents accidental fixture writes outside
+the workspace but is not a security boundary.

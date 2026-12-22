@@ -18,6 +18,8 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
 </p>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-masondelan-selvedge-ca314a25/badge.svg)](https://www.tensorblock.co/mcp/servers/github-masondelan-selvedge-ca314a25)
+
 <!-- mcp-name: io.github.masondelan/selvedge -->
 
 **Persistent decision memory for AI agents.**

@@ -80,6 +80,19 @@ sessions](https://selvedge.sh/guides/verify-first-decision/) to test your setup.
 
 ---
 
+## What's new in v0.3.21
+
+**Preserve more decision state when transferring Agent Trace records.**
+Ordinary and collapsed Agent Trace export/import now retain
+`revisit_after`, `expires_when`, `constraint` and `stale_when`. An overdue
+rejection remains visible in the receiving store's stale-decision report.
+
+Package-description links now use durable URLs instead of repository-relative
+paths. The publishing workflow checks the release tag, source versions and
+built package metadata before uploading to PyPI.
+
+---
+
 ## What's new in v0.3.20
 
 **Recall recorded rollbacks even when their original attempt predates the store.**
@@ -97,18 +110,6 @@ for field definitions and work limits.
 No new runtime dependencies, migrations, tools or external services. Python 3.10
 compatibility remains in this patch; use supported Python 3.11–3.14 for new
 installations. Python 3.15 is not yet in Selvedge's tested matrix.
-
----
-
-## What's new in v0.3.19
-
-**Read an existing decision store without enabling SQL writes.**
-Use `SelvedgeStorage(path, read_only=True)` from Python. It checks the
-store's current schema without initializing or migrating it, and reads
-committed WAL data. Default writable access is unchanged. Each call has
-its own snapshot; SQLite may still create or update WAL/SHM sidecars.
-This is not filesystem write confinement or an authorization boundary.
-See the [read-only library contract](https://github.com/masondelan/selvedge/blob/main/docs/library-read-only.md).
 
 ---
 

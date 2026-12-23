@@ -387,9 +387,14 @@ def test_vendored_schema_nested_required_lists():
     assert conv_items["required"] == ["ranges"]
 
 
-def test_invalid_change_type_coerced_to_modify():
+def test_invalid_change_type_coerced_to_modify_only_for_legacy():
     rec = event_to_trace_record(make_event())
-    rec["metadata"][SELVEDGE_NS]["change_type"] = "edit"  # not a valid ChangeType
+    meta = rec["metadata"][SELVEDGE_NS]
+    meta["change_type"] = "edit"  # not a valid ChangeType
+    with pytest.raises(ValueError, match="invalid Agent Trace native event verb"):
+        trace_record_to_event(rec)
+    # Older records had no explicit identity or link metadata.
+    meta.pop("event_id")
     ev = trace_record_to_event(rec)
     assert ev["change_type"] == "modify"
     ChangeEvent(**ev)  # would raise if change_type were left as "edit"

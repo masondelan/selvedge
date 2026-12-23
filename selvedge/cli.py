@@ -2512,26 +2512,30 @@ def import_migrations(path, fmt, from_git, since, project, dry_run, as_json):
         sys.exit(2)
 
     if fmt == "agent-trace":
-        from .exporters.agent_trace import load_trace_records, trace_record_to_events
+        from .exporters.agent_trace import load_trace_records, trace_records_to_events
         from .models import ChangeEvent
 
-        records = load_trace_records(target.read_text())
         events = []
         seen_ids: set[str] = set()
-        for record in records:
-            for event_dict in trace_record_to_events(record):
-                try:
-                    event = ChangeEvent(**event_dict)
-                except (ValueError, TypeError):
-                    continue
-                # Dedupe within the batch so a re-derived id can't abort the
-                # single-transaction insert on a PRIMARY KEY collision.
-                if event.id in seen_ids:
-                    continue
-                seen_ids.add(event.id)
-                if project:
-                    event.project = project
-                events.append(event)
+        try:
+            records = load_trace_records(target.read_text())
+            event_dicts = trace_records_to_events(records)
+        except (ValueError, TypeError):
+            err_console.print("[red]error:[/red] invalid or unresolved Agent Trace supersession; import a complete, unambiguous trace")
+            sys.exit(2)
+        for event_dict in event_dicts:
+            try:
+                event = ChangeEvent(**event_dict)
+            except (ValueError, TypeError):
+                continue
+            # Dedupe within the batch so a re-derived id can't abort the
+            # single-transaction insert on a PRIMARY KEY collision.
+            if event.id in seen_ids:
+                continue
+            seen_ids.add(event.id)
+            if project:
+                event.project = project
+            events.append(event)
     else:
         from .importers import import_path
 
@@ -2564,7 +2568,15 @@ def import_migrations(path, fmt, from_git, since, project, dry_run, as_json):
     # Single transaction — orders of magnitude faster than one INSERT per
     # event for large Alembic histories, and the import is atomic.
     storage = get_storage()
-    storage.log_event_batch(events)
+    if fmt == "agent-trace":
+        explicit_paths = {event.entity_path for event in events if event.supersedes}
+        try:
+            storage.log_event_batch(events, require_disjoint_paths=explicit_paths)
+        except ValueError:
+            err_console.print("[red]error:[/red] receiver has overlapping explicit decision history; use a fresh receiver trail")
+            sys.exit(2)
+    else:
+        storage.log_event_batch(events)
 
     console.print(
         f"[green]✓[/green] Imported [bold]{len(events)}[/bold] events from "

@@ -182,6 +182,49 @@ The shipped mapping from a `ChangeEvent`:
 > The prose further down this doc that says `extensions.selvedge.*` reflects the
 > original draft; in the shipped format read it as `metadata["dev.selvedge"].*`.
 
+### Explicit supersession and collapsed timestamps
+
+Native metadata now carries a source `event_id` and, when present,
+`supersedes`. Collapsed records also carry each event's original
+`event_timestamp`; the outer record still carries the session's earliest time.
+Importers must resolve explicit supersession against the complete input batch
+before saving any event. The linked target is remapped to the receiver's
+derived ID only when both source IDs are unique, destination IDs are unique,
+and the link points to a prior event at the same path or dotted descendant,
+matching the native explicit-link rule. An equal timestamp in the affected
+trail is ambiguous for recall and is also rejected.
+Every identity-bearing native entry must have recognized change and entity types,
+valid timestamps, typed text and decision-state fields, and a single valid decoded
+event. The importer rejects malformed fields and duplicate identities before any
+write, rather than silently dropping or coercing a native decision. A native
+collapsed session must contain its declared number of events with consistent
+session IDs and identity markers. Only markerless legacy records retain the
+tolerant fallback outside an explicitly linked trail. In an affected canonical
+path (including dotted descendants), mixed identity-bearing and markerless
+events are refused rather than assuming the latter's decision status. This
+cannot prove that a missing standalone record was ever
+present, nor authenticate the supplied content. An identity-bearing native
+supersede must carry its target marker. A
+missing, conflicting, or malformed explicit target is an import error, not
+permission to reopen a different rejection. Intentional native id-less
+supersedes carry a null marker and retain implicit behavior; they do not
+prove which target was originally inferred. If filtering
+removed the target, export the complete decision trail again.
+
+This limited transfer does not establish trust or authorship of user-supplied
+trace records. No inferred target is substituted.
+Older exports did not carry the target ID (or per-event collapsed times);
+their legacy import behavior cannot reconstruct the original links. Verify
+such records against the original decision store before relying on outcomes.
+A direct single-record converter cannot resolve an explicit cross-record
+target; use the batch converter. The CLI imports a linked trail only if its
+canonical path and dotted ancestors/descendants are disjoint from existing
+receiver history, checked inside the same write transaction. Affected dotted
+prefixes use the existing SQLite LIKE ASCII-case folding (literal punctuation,
+non-ASCII case unchanged) without changing exact path equality or explicit
+target eligibility. Use a fresh
+receiver trail; this is not a general merge-fidelity guarantee.
+
 ### Handling non-file entities
 
 Selvedge tracks entities that don't have a file path: `users.email` (DB

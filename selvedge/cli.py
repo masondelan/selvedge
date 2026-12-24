@@ -2512,7 +2512,11 @@ def import_migrations(path, fmt, from_git, since, project, dry_run, as_json):
         sys.exit(2)
 
     if fmt == "agent-trace":
-        from .exporters.agent_trace import load_trace_records, trace_records_to_events
+        from .exporters.agent_trace import (
+            AgentTraceLinkError,
+            load_trace_records,
+            trace_records_to_events,
+        )
         from .models import ChangeEvent
 
         events = []
@@ -2520,6 +2524,9 @@ def import_migrations(path, fmt, from_git, since, project, dry_run, as_json):
         try:
             records = load_trace_records(target.read_text())
             event_dicts = trace_records_to_events(records)
+        except AgentTraceLinkError as exc:
+            err_console.print(f"error: {exc}", markup=False, highlight=False, emoji=False, soft_wrap=True)
+            sys.exit(2)
         except (ValueError, TypeError):
             err_console.print("[red]error:[/red] invalid or unresolved Agent Trace supersession; import a complete, unambiguous trace")
             sys.exit(2)

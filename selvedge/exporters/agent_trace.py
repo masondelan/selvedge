@@ -511,6 +511,17 @@ def _decode_trace_record(record: dict) -> list[dict]:
     return foreign
 
 
+class AgentTraceLinkError(ValueError):
+    """A bounded, safely formatted identity-resolution diagnostic."""
+
+
+def _safe_event_id(value: str) -> str:
+    # Bound the sample before encoding; JSON quoting escapes controls, Unicode
+    # formatting characters and quotes. Never print raw untrusted IDs.
+    sample = json.dumps(value[:48], ensure_ascii=True)
+    return sample + (" (truncated)" if len(value) > 48 else "")
+
+
 def trace_records_to_events(records: list[dict]) -> list[dict]:
     """Decode a complete batch and resolve explicit native supersession links.
 
@@ -658,7 +669,7 @@ def trace_records_to_events(records: list[dict]) -> list[dict]:
     native_source_counts = Counter(em["event_id"] for _, em in strict_entries)
     for event, em in strict_entries:
         if dest_counts[event["id"]] != 1 or native_source_counts[em["event_id"]] != 1:
-            raise ValueError("duplicate Agent Trace native event identity")
+            raise AgentTraceLinkError("duplicate Agent Trace native event identity; import an unambiguous trace")
         if event["entity_type"] != em["entity_type"] or event["change_type"] != em["change_type"]:
             raise ValueError("altered Agent Trace native event")
         for key in _DECISION_STATE_FIELDS:
@@ -700,10 +711,17 @@ def trace_records_to_events(records: list[dict]) -> list[dict]:
             or source_counts[source] != 1
             or len(by_source.get(source, [])) != 1
             or not isinstance(target, str)
-            or source_counts[target] != 1
-            or len(by_source.get(target, [])) != 1
         ):
-            raise ValueError("unresolved or ambiguous Agent Trace supersedes link; import the complete trace")
+            raise ValueError("invalid Agent Trace supersedes source")
+        if source_counts[target] == 0:
+            raise AgentTraceLinkError(
+                f"missing Agent Trace supersedes target ID {_safe_event_id(target)}; "
+                "import the complete trace"
+            )
+        if source_counts[target] != 1 or len(by_source.get(target, [])) != 1:
+            raise AgentTraceLinkError(
+                "ambiguous or undecodable Agent Trace supersedes target; import an unambiguous trace"
+            )
         previous = by_source[target][0]
         if meta_by_source[target].get("change_type") not in VALID_CHANGE_TYPES:
             raise ValueError("invalid Agent Trace supersedes target verb")

@@ -577,6 +577,92 @@ class TestTraceSupersession(unittest.TestCase):
             )
         self.assertEqual([e["reasoning"] for e in db.get_history(limit=10)], ["existing path"])
 
+    def test_cli_link_diagnostics_are_specific_safe_and_atomic(self):
+        runner = CliRunner()
+        path = self.root / "broken.json"
+        dest = self.root / "diagnostics.db"
+        db = SelvedgeStorage(dest)
+        db.log_event(ChangeEvent(entity_path="sentinel.py", change_type="reject", reasoning="sentinel"))
+        before = db.get_history(limit=10)
+        for collapsed in (False, True):
+            original = events_to_trace_records(self.rows, collapse_by_session=collapsed)
+            missing = copy.deepcopy(original)
+            if collapsed:
+                meta = missing[0]["metadata"][SELVEDGE_NS]
+                meta["events"] = [e for e in meta["events"] if e["event_id"] != self.first.id]
+                meta["event_count"] = len(meta["events"])
+            else:
+                missing = [r for r in missing if r["metadata"][SELVEDGE_NS]["event_id"] != self.first.id]
+            for bad_id in (self.first.id, '[red]:warning:"' + chr(27) + chr(10) + chr(0x202e),
+                           "x" * 10000 + "NEVER_PRINT_THIS"):
+                records = copy.deepcopy(missing)
+                entries = [
+                    e for r in records for e in r["metadata"][SELVEDGE_NS].get(
+                        "events", [r["metadata"][SELVEDGE_NS]]
+                    )
+                ]
+                link = next(e for e in entries if e.get("supersedes"))
+                link["supersedes"] = bad_id
+                path.write_text(json.dumps(records))
+                with patch.dict("os.environ", {"SELVEDGE_DB": str(dest), "SELVEDGE_TELEMETRY": "0"}):
+                    result = runner.invoke(cli, ["import", str(path), "--format", "agent-trace"])
+                self.assertEqual(result.exit_code, 2, result.output)
+                self.assertIn("missing Agent Trace supersedes target ID ", result.output)
+                self.assertIn(json.dumps(bad_id[:48], ensure_ascii=True), result.output)
+                self.assertNotIn(chr(27), result.output)
+                self.assertNotIn(chr(0x202e), result.output)
+                self.assertNotIn("NEVER_PRINT_THIS", result.output)
+                self.assertLess(len(result.output), 768)
+                if len(bad_id) > 48:
+                    self.assertIn("(truncated)", result.output)
+                self.assertEqual(db.get_history(limit=10), before)
+            path.write_text(json.dumps(original + copy.deepcopy(original)))
+            with patch.dict("os.environ", {"SELVEDGE_DB": str(dest), "SELVEDGE_TELEMETRY": "0"}):
+                result = runner.invoke(cli, ["import", str(path), "--format", "agent-trace"])
+            self.assertEqual(result.exit_code, 2, result.output)
+            self.assertIn("duplicate Agent Trace native event identity", result.output)
+            self.assertNotIn("missing Agent Trace supersedes target ID", result.output)
+            self.assertEqual(db.get_history(limit=10), before)
+
+    def test_cli_overlapping_native_trails_refused_in_both_import_orders(self):
+        other = SelvedgeStorage(self.root / "other-source.db")
+        rejected = other.log_event(ChangeEvent(
+            entity_path=self.entity, entity_type="function", change_type="reject",
+            reasoning="other agent rejection", timestamp="2026-11-02T00:00:00Z",
+            session_id="other-tool", agent="other-tool",
+        ))
+        other.log_event(ChangeEvent(
+            entity_path=self.entity, entity_type="function", change_type="supersede",
+            reasoning="other agent reconsidered", timestamp="2026-11-04T00:00:00Z",
+            session_id="other-tool", agent="other-tool", supersedes=rejected.id,
+        ))
+        runner = CliRunner()
+        for collapsed in (False, True):
+            batches = [
+                events_to_trace_records(rows, collapse_by_session=collapsed)
+                for rows in (self.rows, other.get_history(limit=10))
+            ]
+            for order in ((0, 1), (1, 0)):
+                dest = self.root / f"order-{collapsed}-{order[0]}.db"
+                path = self.root / "order.json"
+                path.write_text(json.dumps(batches[order[0]]))
+                with patch.dict("os.environ", {"SELVEDGE_DB": str(dest), "SELVEDGE_TELEMETRY": "0"}):
+                    result = runner.invoke(cli, ["import", str(path), "--format", "agent-trace"])
+                    self.assertEqual(result.exit_code, 0, result.output)
+                    db = SelvedgeStorage(dest)
+                    before = db.get_history(limit=10)
+                    prior = db.get_prior_attempts(entity_path=self.entity)
+                    status = db.get_decision_status(self.entity)
+                    stale = db.get_stale_decisions(now="2026-12-01T00:00:00Z")
+                    path.write_text(json.dumps(batches[order[1]]))
+                    result = runner.invoke(cli, ["import", str(path), "--format", "agent-trace"])
+                    self.assertEqual(result.exit_code, 2, result.output)
+                    self.assertIn("receiver has overlapping explicit decision history", result.output)
+                self.assertEqual(db.get_history(limit=10), before)
+                self.assertEqual(db.get_prior_attempts(entity_path=self.entity), prior)
+                self.assertEqual(db.get_decision_status(self.entity), status)
+                self.assertEqual(db.get_stale_decisions(now="2026-12-01T00:00:00Z"), stale)
+
     def test_cli_collision_is_atomic_and_missing_fails_closed(self):
         records = events_to_trace_records(self.rows)
         target = self.root / "trace.json"

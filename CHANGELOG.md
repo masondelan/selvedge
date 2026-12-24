@@ -8,6 +8,25 @@ Selvedge uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.21]
+
+### Fixed
+- Preserve `revisit_after`, `expires_when`, `constraint` and `stale_when`
+  through ordinary and collapsed Agent Trace export/import. An overdue
+  rejection stays visible in the receiving store's stale-decision report.
+- Preserve explicit supersession targets and per-event timestamps in native
+  Agent Trace transfers of complete, unambiguous decision trails into disjoint
+  receiver history. Reject malformed or overlapping linked trails atomically
+  instead of guessing which verdict to reopen. Older exports without target
+  identities cannot reconstruct the original links; this is not a general
+  merge-fidelity or authenticity guarantee.
+- Use durable URLs for package-description links that previously depended on
+  GitHub's repository-relative rendering.
+
+### Changed
+- Reject invalid release tags, stale source version pins and mismatched or
+  missing wheel/sdist metadata before the PyPI upload step.
+
 ## [0.3.20]
 
 ### Fixed

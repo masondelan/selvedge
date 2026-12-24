@@ -222,6 +222,29 @@ def canonicalize_entity_path(entity_path: str) -> str:
     return canonical or trimmed
 
 
+# SQLite's built-in LIKE folds ASCII letters only. Match the read-side
+# exact equality OR escaped dotted-prefix predicate for import conflict
+# checks; do not change stored case or explicitly linked target eligibility.
+_SQLITE_LIKE_ASCII_FOLD = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
+
+
+def matches_dotted_entity_query(entity_path: str, query_path: str) -> bool:
+    """Match the storage's binary equality or escaped dotted-prefix LIKE.
+
+    Inputs are canonical paths; punctuation is literal, just as in _escape_like.
+    LIKE also stops at an embedded NUL, unlike SQL binary equality.
+    """
+    if entity_path == query_path:
+        return True
+    candidate = entity_path.split("\0", 1)[0].translate(_SQLITE_LIKE_ASCII_FOLD)
+    prefix = query_path.split("\0", 1)[0].translate(_SQLITE_LIKE_ASCII_FOLD)
+    if "\0" in query_path:
+        return candidate == prefix
+    return candidate.startswith(prefix + ".")
+
+
 def _parse_iso(ts: str) -> datetime:
     """Parse a stored canonical UTC timestamp into an aware ``datetime``.
 
@@ -836,7 +859,9 @@ class SelvedgeStorage:
         return event
 
     @_retry_on_locked
-    def log_event_batch(self, events: Iterable[ChangeEvent]) -> list[ChangeEvent]:
+    def log_event_batch(
+        self, events: Iterable[ChangeEvent], *, require_disjoint_paths: Iterable[str] = ()
+    ) -> list[ChangeEvent]:
         """
         Persist multiple ChangeEvents in a single transaction.
 
@@ -852,7 +877,19 @@ class SelvedgeStorage:
         if not events:
             return events
         rows = [self._event_row(self._normalize_for_storage(e)) for e in events]
+        disjoint = {canonicalize_entity_path(path) for path in require_disjoint_paths}
         with self._session(immediate=True) as conn:
+            if disjoint:
+                # Include older pre-canonicalization rows; applying exactly
+                # the storage normalization prevents alias bypass.
+                for row in conn.execute("SELECT DISTINCT entity_path FROM events"):
+                    existing = canonicalize_entity_path(row["entity_path"])
+                    if any(
+                        matches_dotted_entity_query(existing, path)
+                        or matches_dotted_entity_query(path, existing)
+                        for path in disjoint
+                    ):
+                        raise ValueError("receiver already contains history overlapping an explicit imported decision")
             conn.executemany(self._INSERT_SQL, rows)
             chain.append_event_records(conn, events)
         return events

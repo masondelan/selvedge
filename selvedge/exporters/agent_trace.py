@@ -44,7 +44,7 @@ import re
 import uuid
 from typing import Any
 
-from ..models import VALID_CHANGE_TYPES
+from ..models import VALID_CHANGE_TYPES, VALID_ENTITY_TYPES
 
 # Pinned to the Agent Trace spec version this module targets.
 AGENT_TRACE_VERSION = "0.1.0"
@@ -147,7 +147,7 @@ def _contributor(agent: str) -> dict:
     return {"type": "ai" if agent else "unknown"}
 
 
-# Additive native decision state; supersedes needs a separate ID mapping
+# Additive native decision state. Explicit supersedes is batch-mapped below
 # because collapsed records regenerate event IDs on import.
 _DECISION_STATE_FIELDS = ("revisit_after", "expires_when", "constraint", "stale_when")
 
@@ -165,6 +165,16 @@ def _selvedge_meta(event: dict) -> dict:
         "changeset_id": event.get("changeset_id", ""),
         "project": event.get("project", ""),
     }
+    event_id = event.get("id")
+    if isinstance(event_id, str) and event_id:
+        meta["event_id"] = event_id
+    supersedes = event.get("supersedes")
+    if isinstance(supersedes, str) and supersedes:
+        meta["supersedes"] = supersedes
+    elif event.get("change_type") == "supersede":
+        # New native id-less records state the absence explicitly. A missing
+        # marker must not silently turn a targeted supersede into inference.
+        meta["supersedes"] = None
     for key in _DECISION_STATE_FIELDS:
         value = event.get(key)
         if isinstance(value, str) and value:
@@ -261,7 +271,9 @@ def _collapsed_record(events: list[dict], tool_version: str) -> dict:
     files_by_path: dict[str, dict] = {}
     per_event_meta: list[dict] = []
     for event in events:
-        per_event_meta.append(_selvedge_meta(event))
+        meta = _selvedge_meta(event)
+        meta["event_timestamp"] = event.get("timestamp", "")
+        per_event_meta.append(meta)
         entity_path = event.get("entity_path", "")
         if _is_file_entity(event.get("entity_type", ""), entity_path):
             path = _file_path(entity_path)
@@ -410,10 +422,13 @@ def _event_from_selvedge_meta(record: dict, sv: dict, idx: int | None = None) ->
             decision_state["expires_when"] = validate_expires_when(decision_state["expires_when"])
         except ValueError:
             del decision_state["expires_when"]
+    timestamp = record.get("timestamp", "")
+    if idx is not None:
+        timestamp = sv.get("event_timestamp", timestamp)
     return {
         **decision_state,
         "id": rid,
-        "timestamp": record.get("timestamp", ""),
+        "timestamp": timestamp,
         "entity_type": sv.get("entity_type") or "other",
         "entity_path": entity_path,
         "change_type": _coerce_change_type(sv.get("change_type")),
@@ -428,7 +443,7 @@ def _event_from_selvedge_meta(record: dict, sv: dict, idx: int | None = None) ->
     }
 
 
-def trace_record_to_events(record: dict) -> list[dict]:
+def _decode_trace_record(record: dict) -> list[dict]:
     """Convert one Agent Trace record to zero or more ChangeEvent dicts.
 
     - A Selvedge **collapsed** record (`--collapse-by-session` export, marked
@@ -494,6 +509,247 @@ def trace_record_to_events(record: dict) -> list[dict]:
             "metadata": "{}",
         })
     return foreign
+
+
+def trace_records_to_events(records: list[dict]) -> list[dict]:
+    """Decode a complete batch and resolve explicit native supersession links.
+
+    Never fall back to an id-less supersede when an explicit link was supplied.
+    Unresolved, ambiguous, or inconsistent links reject the entire import; a
+    filtered or edited trace is not sufficient evidence for reopening a verdict.
+    Existing records without the new metadata retain legacy behavior.
+    """
+    from collections import Counter
+
+    from ..models import ChangeEvent
+    from ..storage import canonicalize_entity_path, matches_dotted_entity_query
+    from ..timeutil import normalize_timestamp
+
+    events: list[dict] = []
+    native: list[tuple[dict | None, dict, bool]] = []
+    strict_entries: list[tuple[dict, dict]] = []
+
+    def is_native_entry(em: dict) -> bool:
+        return any(key in em for key in ("event_id", "supersedes", "event_timestamp"))
+
+    def validate_native_entry(em: dict, *, collapsed: bool) -> None:
+        if not is_native_entry(em):
+            return  # legacy representation
+        source = em.get("event_id")
+        entity = em.get("entity")
+        change_type = em.get("change_type")
+        if (
+            not isinstance(source, str) or not source.strip()
+            or not isinstance(entity, str) or not entity.strip()
+            or not isinstance(change_type, str)
+        ):
+            raise ValueError("malformed Agent Trace native event identity")
+        if change_type not in VALID_CHANGE_TYPES:
+            raise ValueError("invalid Agent Trace native event verb")
+        entity_type = em.get("entity_type")
+        if not isinstance(entity_type, str) or entity_type not in VALID_ENTITY_TYPES:
+            raise ValueError("invalid Agent Trace native entity type")
+        # The exporter emits these text fields even when their value is empty.
+        # Optional decision fields, when present, must not be silently discarded
+        # by the permissive legacy decoder.
+        for key in ("reasoning", "agent", "session_id", "project", "changeset_id"):
+            if not isinstance(em.get(key), str):
+                raise ValueError("invalid Agent Trace native text field")
+        for key in _DECISION_STATE_FIELDS:
+            if key in em and not isinstance(em[key], str):
+                raise ValueError("invalid Agent Trace native decision field")
+        if em.get("expires_when"):
+            from ..expires_when import validate_expires_when
+
+            validate_expires_when(em["expires_when"])
+        if not collapsed and "event_timestamp" in em:
+            raise ValueError("unexpected per-event Agent Trace timestamp")
+        if change_type == "supersede" and "supersedes" not in em:
+            raise ValueError("missing Agent Trace supersedes marker")
+        if "supersedes" in em and (
+            change_type != "supersede"
+            or (em["supersedes"] is not None and not isinstance(em["supersedes"], str))
+            or em["supersedes"] == ""
+        ):
+            raise ValueError("invalid Agent Trace supersedes marker")
+        if collapsed:
+            timestamp = em.get("event_timestamp")
+            if not isinstance(timestamp, str):
+                raise ValueError("missing per-event Agent Trace timestamp")
+            normalize_timestamp(timestamp)
+
+    def validate_native_record(record: dict) -> None:
+        if not isinstance(record.get("id"), str) or not record["id"].strip():
+            raise ValueError("invalid Agent Trace native record ID")
+        if not isinstance(record.get("timestamp"), str):
+            raise ValueError("invalid Agent Trace native record timestamp")
+        normalize_timestamp(record["timestamp"])
+        if "vcs" in record:
+            vcs = record["vcs"]
+            if not isinstance(vcs, dict) or not isinstance(vcs.get("revision"), str):
+                raise ValueError("invalid Agent Trace native VCS revision")
+
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("invalid Agent Trace record")
+        meta = record.get("metadata") or {}
+        sv = meta.get(SELVEDGE_NS) if isinstance(meta, dict) else None
+        collapsed = False
+        if isinstance(sv, dict):
+            if "collapsed" in sv or "events" in sv:
+                if (
+                    sv.get("collapsed") is not True
+                    or not isinstance(sv.get("events"), list)
+                    or not sv["events"]
+                    or any(key in sv for key in ("event_id", "supersedes", "event_timestamp"))
+                ):
+                    raise ValueError("malformed Agent Trace collapsed record")
+                collapsed = True
+                for em in sv["events"]:
+                    if not isinstance(em, dict):
+                        raise ValueError("malformed Agent Trace collapsed event")
+                    validate_native_entry(em, collapsed=True)
+                if any(is_native_entry(em) for em in sv["events"]):
+                    validate_native_record(record)
+                    count = sv.get("event_count")
+                    session = sv.get("session_id")
+                    if (
+                        type(count) is not int or count != len(sv["events"])
+                        or not isinstance(session, str) or not session
+                        or any(
+                            not is_native_entry(em) or em["session_id"] != session
+                            for em in sv["events"]
+                        )
+                    ):
+                        raise ValueError("incomplete or inconsistent Agent Trace native session")
+            else:
+                validate_native_entry(sv, collapsed=False)
+                if is_native_entry(sv):
+                    validate_native_record(record)
+                if "event_id" in sv and _record_id(sv["event_id"]) != _record_id(record.get("id")):
+                    raise ValueError("inconsistent Agent Trace source event ID")
+        decoded = _decode_trace_record(record)
+        events.extend(decoded)
+        if not isinstance(sv, dict):
+            continue
+        by_id = {e["id"]: e for e in decoded}
+        if collapsed:
+            for i, em in enumerate(sv["events"]):
+                if isinstance(em, dict):
+                    rid = _record_id(f"{record.get('id')}:{i}")
+                    event = by_id.get(rid)
+                    native.append((event, em, True))
+                    if is_native_entry(em):
+                        if event is None:
+                            raise ValueError("missing decoded Agent Trace native event")
+                        strict_entries.append((event, em))
+        elif sv.get("entity"):
+            event = by_id.get(_record_id(record.get("id")))
+            native.append((event, sv, False))
+            if is_native_entry(sv):
+                if event is None:
+                    raise ValueError("missing decoded Agent Trace native event")
+                strict_entries.append((event, sv))
+
+    # Never let the CLI's legacy invalid-event/deduplication fallback discard
+    # an identity-bearing event. Validate all decoded native rows, before any
+    # write, regardless of whether they participated in an explicit link.
+    dest_counts = Counter(e["id"] for e in events)
+    native_source_counts = Counter(em["event_id"] for _, em in strict_entries)
+    for event, em in strict_entries:
+        if dest_counts[event["id"]] != 1 or native_source_counts[em["event_id"]] != 1:
+            raise ValueError("duplicate Agent Trace native event identity")
+        if event["entity_type"] != em["entity_type"] or event["change_type"] != em["change_type"]:
+            raise ValueError("altered Agent Trace native event")
+        for key in _DECISION_STATE_FIELDS:
+            if em.get(key) and not event.get(key):
+                raise ValueError("lost Agent Trace native decision field")
+        ChangeEvent(**event)
+
+    if not any("supersedes" in meta for _, meta, _ in native):
+        return events
+
+    strict_ids = {event["id"] for event, _ in strict_entries}
+    by_source: dict[str, list[dict]] = {}
+    meta_by_source: dict[str, dict] = {}
+    source_counts = Counter(
+        source for _, metadata, _ in native
+        if isinstance(source := metadata.get("event_id"), str) and source
+    )
+    for event, meta, collapsed in native:
+        source = meta.get("event_id")
+        if event is not None and isinstance(source, str) and source:
+            if collapsed:
+                timestamp = meta.get("event_timestamp")
+                if not isinstance(timestamp, str):
+                    raise ValueError("missing per-event Agent Trace timestamp")
+                normalize_timestamp(timestamp)
+            if not collapsed and _record_id(source) != event["id"]:
+                raise ValueError("inconsistent Agent Trace source event ID")
+            by_source.setdefault(source, []).append(event)
+            meta_by_source[source] = meta
+
+    for event, meta, _ in native:
+        target = meta.get("supersedes")
+        if "supersedes" not in meta or target is None:
+            continue
+        source = meta.get("event_id")
+        if (
+            event is None or event["change_type"] != "supersede"
+            or not isinstance(source, str)
+            or source_counts[source] != 1
+            or len(by_source.get(source, [])) != 1
+            or not isinstance(target, str)
+            or source_counts[target] != 1
+            or len(by_source.get(target, [])) != 1
+        ):
+            raise ValueError("unresolved or ambiguous Agent Trace supersedes link; import the complete trace")
+        previous = by_source[target][0]
+        if meta_by_source[target].get("change_type") not in VALID_CHANGE_TYPES:
+            raise ValueError("invalid Agent Trace supersedes target verb")
+        entity = canonicalize_entity_path(event["entity_path"])
+        previous_entity = canonicalize_entity_path(previous["entity_path"])
+        if (
+            not isinstance(event["timestamp"], str)
+            or not isinstance(previous["timestamp"], str)
+            or event["id"] == previous["id"]
+            or dest_counts[event["id"]] != 1 or dest_counts[previous["id"]] != 1
+            or not (
+                previous_entity == entity
+                or previous_entity.startswith(entity + ".")
+            )
+            or normalize_timestamp(previous["timestamp"]) > normalize_timestamp(event["timestamp"])
+        ):
+            raise ValueError("invalid Agent Trace supersedes target")
+        # Storage queries order by timestamp without a secondary key. An
+        # explicit link preserves target identity but not the observable
+        # latest verdict if the linked trail has timestamp ties.
+        trail = [
+            e for e in events
+            if isinstance(e["entity_path"], str)
+            and matches_dotted_entity_query(canonicalize_entity_path(e["entity_path"]), entity)
+        ]
+        timestamps: list[str] = []
+        for entry in trail:
+            if entry["id"] not in strict_ids:
+                raise ValueError("markerless event in explicit Agent Trace linked trail")
+            timestamp = entry["timestamp"]
+            if not isinstance(timestamp, str):
+                raise ValueError("invalid timestamp in Agent Trace linked trail")
+            timestamps.append(normalize_timestamp(timestamp))
+        if len(set(timestamps)) != len(timestamps):
+            raise ValueError("ambiguous equal timestamps in Agent Trace linked trail")
+        event["supersedes"] = previous["id"]
+        # Validate both rows with the actual storage model before the CLI's
+        # legacy malformed-event skipping can discard either member.
+        ChangeEvent(**previous)
+        ChangeEvent(**event)
+    return events
+
+
+def trace_record_to_events(record: dict) -> list[dict]:
+    """Decode one record; explicit cross-record links require the batch API."""
+    return trace_records_to_events([record])
 
 
 def trace_record_to_event(record: dict) -> dict | None:

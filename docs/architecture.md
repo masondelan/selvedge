@@ -354,6 +354,21 @@ shape is illustrative; use the settings format and location your client expects.
 }
 ```
 
+### Opt-in query-only MCP profile
+
+The default server still registers all eight tools. With the query-only
+startup profile, a separate FastMCP server is constructed with an explicit
+allowlist of the seven query functions; the writer is never registered on
+that server. The same function implementations and tool schemas are reused.
+New full-server tools are not automatically exposed in the restricted
+profile. Startup selects the profile once; it cannot be switched through an
+MCP request.
+
+This controls tool capability, not storage immutability. Existing query
+functions can initialize or migrate the database and write local access
+records, and other processes are not restricted. See
+[query-only setup and limits](getting-started.md#optional-query-only-mcp-sessions).
+
 ---
 
 ## System prompt / end-user agent instructions

@@ -31,7 +31,9 @@ Convention notes for v0.3.3+:
 """
 
 import inspect
+import os
 import sys
+from collections.abc import Callable
 from typing import Annotated, TypedDict
 
 from mcp.server.fastmcp import FastMCP
@@ -998,6 +1000,48 @@ def _tighten_descriptions() -> None:
 _tighten_descriptions()
 
 
+def _query_only_server() -> FastMCP:
+    """Build a separate server with an explicit, fixed query-tool allowlist.
+
+    This restricts MCP exposure and invocation, not database writes. Existing
+    query implementations can initialize or migrate a store and record local
+    tool-call activity. It is not an authorization boundary for other clients,
+    processes, or filesystem access.
+    """
+    server = FastMCP(
+        "selvedge",
+        instructions=(
+            "Query-only Selvedge session. Retrieve recorded code decisions "
+            "and their stated reasons; no decision-recording tool is available. "
+            "Use prior_attempts before editing, blame for the latest reason, "
+            "diff for entity history, history for broader activity, changeset "
+            "for grouped records, search for text, and stale_decisions for "
+            "review candidates. Recorded reasons may be incomplete or wrong; "
+            "check applicability. This profile does not make the database "
+            "immutable; queries may initialize, migrate or record access."
+        ),
+    )
+    # Never infer authorization from tool annotation hints alone. A newly
+    # registered full-server tool is not exposed here until explicitly reviewed.
+    allowed: tuple[tuple[Callable[..., object], str], ...] = (
+        (diff, "Diff an entity's history"),
+        (blame, "Blame an entity"),
+        (history, "Browse history"),
+        (changeset, "Get a changeset"),
+        (search, "Search events"),
+        (prior_attempts, "Prior attempts on an entity"),
+        (stale_decisions, "Stale decisions due for revisit"),
+    )
+    for function, title in allowed:
+        server.add_tool(
+            function,
+            title=title,
+            description=inspect.cleandoc(function.__doc__ or ""),
+            annotations=_READ_ANNOTATIONS,
+        )
+    return server
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1012,27 +1056,40 @@ def main() -> None:
     serving, which looks like a hang when stdin is a terminal.
     """
     argv = sys.argv[1:]
-    if argv:
-        # stderr, never stdout: stdout is the MCP frame channel.
-        if argv[0] in ("-V", "--version"):
-            print(f"selvedge-server {__version__}", file=sys.stderr)
-            sys.exit(0)
-        if argv[0] in ("-h", "--help"):
-            print(
-                f"selvedge-server {__version__}\n\n"
-                "Runs the Selvedge MCP server over stdio. Takes no arguments —\n"
-                "MCP hosts launch it directly. For the CLI, use `selvedge --help`.\n\n"
-                "  -V, --version   print the version and exit\n"
-                "  -h, --help      print this message and exit\n",
-                file=sys.stderr,
-            )
-            sys.exit(0)
+    # stdout is reserved for MCP frames, including on startup errors.
+    if argv in (["-V"], ["--version"]):
+        print(f"selvedge-server {__version__}", file=sys.stderr)
+        sys.exit(0)
+    if argv in (["-h"], ["--help"]):
         print(
-            f"selvedge-server: unexpected argument {argv[0]!r} "
-            "(this binary takes none; see --help)",
+            f"selvedge-server {__version__}\n\n"
+            "Runs the Selvedge MCP server over stdio. For the CLI, use "
+            "`selvedge --help`.\n\n"
+            "  -V, --version   print the version and exit\n"
+            "  -h, --help      print this message and exit\n"
+            "  --query-only    expose only the seven query tools\n\n"
+            "SELVEDGE_MCP_PROFILE may be full (default) or query-only. "
+            "Invalid or conflicting settings are rejected. Query-only "
+            "restricts MCP tools, not database or filesystem writes.",
+            file=sys.stderr,
+        )
+        sys.exit(0)
+    if argv not in ([], ["--query-only"]):
+        print("selvedge-server: unexpected arguments (see --help)", file=sys.stderr)
+        sys.exit(2)
+
+    profile = os.environ.get("SELVEDGE_MCP_PROFILE")
+    if profile not in (None, "full", "query-only"):
+        print(
+            "selvedge-server: SELVEDGE_MCP_PROFILE must be full or query-only",
             file=sys.stderr,
         )
         sys.exit(2)
+    if argv and profile == "full":
+        print("selvedge-server: conflicting MCP profile settings", file=sys.stderr)
+        sys.exit(2)
+    query_only = bool(argv) or profile == "query-only"
+    selected_server = _query_only_server() if query_only else mcp
 
     # Configure structured logging once per process. Verbosity is controlled
     # by SELVEDGE_LOG_LEVEL (default WARNING).
@@ -1045,7 +1102,7 @@ def main() -> None:
 
     _telemetry.ping_async("server")
 
-    mcp.run()
+    selected_server.run()
 
 
 if __name__ == "__main__":

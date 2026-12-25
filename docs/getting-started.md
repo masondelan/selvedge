@@ -78,6 +78,88 @@ Agents with shell access can use the CLI instead.
 See [client-specific examples and the optional plugin](../README.md#works-with-any-mcp-client)
 for exact setup instructions. Restart the client and approve tools if required.
 
+## Optional: query-only MCP sessions
+
+For tasks that should retrieve existing decision records without recording new
+ones through MCP, use the query-only profile (added after v0.3.21). It is an
+opt-in server startup setting; the ordinary eight-tool profile remains the
+default. The query-only server exposes exactly seven query tools: `diff`,
+`blame`, `history`, `changeset`, `search`, `prior_attempts` and
+`stale_decisions`. It does not register `log_change`; a direct MCP request
+for that tool is rejected even without prior tool discovery.
+
+Launch the server through your local MCP client using this common settings
+shape (adapt it to the client's format):
+
+```json
+{
+  "mcpServers": {
+    "selvedge": {
+      "command": "selvedge-server",
+      "args": ["--query-only"],
+      "env": {
+        "SELVEDGE_DB": "/path/to/your/project/.selvedge/selvedge.db"
+      }
+    }
+  }
+}
+```
+
+Alternatively, omit `args` and set `"SELVEDGE_MCP_PROFILE": "query-only"`
+alongside `SELVEDGE_DB` in the server environment. For a source checkout,
+the equivalent stdio launch command is
+`python -m selvedge.server --query-only`; the executable command is
+`selvedge-server --query-only`. These are MCP launch commands, not
+interactive terminal commands.
+
+The only accepted environment values are exactly `full` and `query-only`.
+An unset variable uses the full profile unless the flag is present.
+Empty, misspelled or differently capitalized values and a conflicting
+`SELVEDGE_MCP_PROFILE=full` with `--query-only` exit with status 2 before
+serving; setting both the flag and `query-only` is allowed. Restart the
+server to change profiles. Do not use the full change-logging prompt below
+for a query-only session.
+
+**Scope and limits:** Query-only is an MCP tool-availability restriction,
+not a database read-only mode, filesystem sandbox, authentication mechanism
+or authorization boundary. Ordinary queries may create or migrate the
+database and append local tool-call audit records; another client, CLI or
+process with database/file access can still change it. It neither limits
+which records the query tools may retrieve nor prevents a caller from using
+a different launcher or tool. It retains the existing optional
+[heartbeat telemetry](telemetry.md), which is off by default and can be
+disabled with `SELVEDGE_NO_TELEMETRY=1`. Explicit fuzzy recall with the
+optional semantic index may load or download a model into its cache; without
+an applicable index, it falls back without loading the model. Connected
+agents may send retrieved context to their own providers. Query-only is
+therefore not a no-write or no-network guarantee. The separate
+[read-only storage library contract](library-read-only.md) has different
+semantics and is not activated by this MCP profile.
+
+**Synthetic verification:** With a development installation from this
+checkout (install `.[dev]` in a disposable environment), run:
+
+```sh
+python -m pytest -q tests/test_mcp_query_profile.py
+```
+
+These real stdio tests use disposable databases. They check default inventory,
+query-schema parity, raw denied calls before discovery (without creating a
+database), rejection of invalid startup settings, seeded decision retrieval,
+and the existing write side effects of successful queries. They do not prove
+that a particular native agent configuration is active or that agents make
+better decisions; verify the configured tool inventory in your MCP client.
+
+In the synthetic stdio measurement on Python 3.13.13 and MCP SDKs 1.21.1
+and 1.30.0, compact JSON serialization of the tool definitions was 22,531
+bytes for the full profile and 13,889 for query-only (38.4% smaller). The
+name/description/input-schema subset was 18,384 versus 10,318 bytes (43.9%
+smaller); the serialized initialization instructions value was 2,664 versus
+507 bytes (81.0% smaller). These are JSON byte counts of those values,
+excluding protocol framing, not model token counts, billed usage or evidence
+of improved agent behavior. No new runtime dependencies or schema changes
+are required.
+
 ## Tell your agent to log changes
 
 Add this to the project instructions or system prompt your agent reads.

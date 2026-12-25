@@ -68,3 +68,49 @@ def configure_logging(level: str | None = None) -> None:
     root.setLevel(_resolve_level(level))
     # Stop propagation to the root logger — we own our own pipeline.
     root.propagate = False
+
+
+class _McpRequestValidationFilter(logging.Filter):
+    """Redact one known MCP SDK warning before root handlers format it.
+
+    MCP SDK 1.x logs the validation exception using logging.warning() from
+    mcp.shared.session._receive_loop. Pydantic's exception includes request
+    input values and can span hundreds of lines. Don't change root verbosity,
+    handler configuration, or unrelated diagnostics.
+    """
+
+    def __init__(self, source: str) -> None:
+        super().__init__()
+        self._source = os.path.realpath(source)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if (
+            record.name == "root"
+            and record.levelno == logging.WARNING
+            and record.funcName == "_receive_loop"
+            and isinstance(record.msg, str)
+            and not record.args
+            and record.exc_info is None
+            and record.msg.startswith("Failed to validate request: ")
+            and os.path.realpath(record.pathname) == self._source
+        ):
+            record.msg = "Failed to validate request (MCP SDK; details omitted)"
+        return True
+
+
+def configure_mcp_validation_logging() -> None:
+    """Install the narrow warning filter for the stdio server entry point only.
+
+    Root-logger filters do not run on descendant records propagated to root.
+    The SDK emits the affected record directly on root. Install here rather
+    than replacing handlers (including those an SDK configures later).
+    Library imports and the CLI do not call this function.
+    """
+    from mcp.shared import session
+
+    source = getattr(session, "__file__", None)
+    if not source:
+        return
+    root = logging.getLogger()
+    if not any(isinstance(f, _McpRequestValidationFilter) for f in root.filters):
+        root.addFilter(_McpRequestValidationFilter(source))

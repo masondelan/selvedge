@@ -400,3 +400,183 @@ def test_symbol_relative_movement_is_uncertain(tmp_path: Path) -> None:
     assert code == 3
     actual = {r["event_id"]: r["verdict"] for r in report["items"] if r["event_id"]}
     assert actual == {"moved": "unresolvable", "changed": "verified"}
+
+
+def _claim(storage: SelvedgeStorage, entity: str, rev: str, event_id: str,
+           change: str = "modify", agent: str = "") -> None:
+    storage.log_event(ChangeEvent(
+        id=event_id, entity_path=entity, entity_type="function" if "::" in entity else "file",
+        change_type=change, git_commit=rev, agent=agent,
+    ))
+
+
+def test_unsupported_git_objects_are_not_file_matches(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = create_repo(repo, {"file.txt": "regular"})
+    db = tmp_path / "fixture.db"
+    storage = SelvedgeStorage(db)
+    (repo / "link.txt").symlink_to("file.txt")
+    git(repo, "add", "link.txt")
+    git(repo, "update-index", "--add", "--cacheinfo", f"160000,{base},module")
+    git(repo, "commit", "-qm", "add symlink and gitlink")
+    rev = git(repo, "rev-parse", "HEAD")
+    _claim(storage, "link.txt", rev, "link", "add")
+    _claim(storage, "module", rev, "gitlink", "add")
+    code, report = run_cli(repo, db, rev)
+    actual = {r["event_id"]: (r["verdict"], r["reason"])
+              for r in report["items"] if r["event_id"]}
+    assert code == 3 and actual == {
+        "link": ("unresolvable", "unsupported_git_object"),
+        "gitlink": ("unresolvable", "unsupported_git_object"),
+    }
+
+
+def test_file_and_function_edit_kind_disagreement(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    create_repo(repo, {"one.py": "def f():\n    return 0\n"})
+    db = tmp_path / "fixture.db"
+    storage = SelvedgeStorage(db)
+    (repo / "one.py").write_text("def f():\n    return 1\n")
+    rev = commit(repo, "modify existing file and function")
+    for eid, entity, kind in (
+        ("file-add", "one.py", "add"), ("file-delete", "one.py", "delete"),
+        ("f-create", "one.py::f", "create"), ("f-remove", "one.py::f", "remove"),
+        ("good", "one.py::f", "modify"),
+    ):
+        _claim(storage, entity, rev, eid, kind)
+    code, report = run_cli(repo, db, rev)
+    actual = {r["event_id"]: (r["verdict"], r["reason"])
+              for r in report["items"] if r["event_id"]}
+    assert code != 0
+    assert actual == {
+        "file-add": ("unresolvable", "change_kind_mismatch"),
+        "file-delete": ("unresolvable", "change_kind_mismatch"),
+        "f-create": ("unresolvable", "change_kind_mismatch"),
+        "f-remove": ("unresolvable", "change_kind_mismatch"),
+        "good": ("verified", ""),
+    }
+
+
+def test_agent_label_does_not_hide_supported_claim(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    create_repo(repo, {"one.txt": "before", "other.txt": "unchanged"})
+    db = tmp_path / "fixture.db"
+    storage = SelvedgeStorage(db)
+    (repo / "one.txt").write_text("after")
+    rev = commit(repo, "modify")
+    _claim(storage, "one.txt", rev, "good")
+    _claim(storage, "other.txt", rev, "labelled-edit", agent="git-import")
+    code, report = run_cli(repo, db, rev)
+    actual = {r["event_id"]: r["verdict"] for r in report["items"] if r["event_id"]}
+    assert code == 1 and actual == {"good": "verified", "labelled-edit": "false_claim"}
+    assert report["repository_coverage"]["supported_claims"] == 2
+
+
+def test_explicit_commit_in_repository_with_unborn_head(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    create_repo(repo, {"one.txt": "before"})
+    (repo / "one.txt").write_text("after")
+    rev = commit(repo, "modify")
+    git(repo, "symbolic-ref", "HEAD", "refs/heads/unborn")
+    db = tmp_path / "fixture.db"
+    storage = SelvedgeStorage(db)
+    _claim(storage, "one.txt", rev, "good")
+    code, report = run_cli(repo, db, rev)
+    assert code == 0 and report["commits"] == 1
+    assert next(r for r in report["items"] if r["event_id"] == "good")["verdict"] == "verified"
+
+
+def test_diff_match_does_not_authenticate_mutable_event_link(tmp_path: Path) -> None:
+    import sqlite3
+
+    repo = tmp_path / "repo"
+    create_repo(repo, {"one.txt": "before"})
+    (repo / "one.txt").write_text("after")
+    rev = commit(repo, "modify")
+    db = tmp_path / "fixture.db"
+    storage = SelvedgeStorage(db)
+    _claim(storage, "one.txt", "", "mutable")
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("UPDATE events SET git_commit=? WHERE id='mutable'", (rev,))
+        conn.commit()
+    finally:
+        conn.close()
+    code, report = run_cli(repo, db, rev)
+    assert code == 0
+    item = next(r for r in report["items"] if r["event_id"] == "mutable")
+    assert item["verdict"] == "verified"
+    assert item["binding"] == "unprovenanced"
+    assert report["verified_meaning"] == "diff match only"
+
+
+def test_regular_file_without_python_parse_still_has_diff_match(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    create_repo(repo, {"one.py": "def f():\n    return 0\n"})
+    (repo / "one.py").write_text("def f(\n")
+    rev = commit(repo, "temporarily invalid Python")
+    db = tmp_path / "fixture.db"
+    storage = SelvedgeStorage(db)
+    _claim(storage, "one.py", rev, "file")
+    _claim(storage, "one.py::f", rev, "function")
+    code, report = run_cli(repo, db, rev)
+    actual = {r["event_id"]: (r["verdict"], r["reason"])
+              for r in report["items"] if r["event_id"]}
+    assert code == 3
+    assert actual == {"file": ("verified", ""),
+                      "function": ("unresolvable", "python_parse_or_blob_unavailable")}
+
+
+def test_valid_edit_kinds_and_explicit_detached_commit_range(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    base = create_repo(repo, {"one.py": "def f():\n    return 0\n"})
+    db = tmp_path / "fixture.db"
+    storage = SelvedgeStorage(db)
+    (repo / "one.py").write_text("def f():\n    return 0\n\ndef g():\n    return 1\n")
+    function_add = commit(repo, "add function")
+    _claim(storage, "one.py::g", function_add, "fa", "create")
+    (repo / "one.py").write_text("def f():\n    return 0\n")
+    function_remove = commit(repo, "remove function")
+    _claim(storage, "one.py::g", function_remove, "fr", "delete")
+    (repo / "new.txt").write_text("new")
+    file_add = commit(repo, "add file")
+    _claim(storage, "new.txt", file_add, "a", "add")
+    (repo / "new.txt").unlink()
+    file_remove = commit(repo, "remove file")
+    _claim(storage, "new.txt", file_remove, "d", "remove")
+    # Create an actual unreferenced commit object over the visible tip,
+    # leaving HEAD and the current branch untouched. Explicit selection
+    # is allowed, and outside-range local objects are coverage only.
+    (repo / "one.py").write_text("def f():\n    return 7\n")
+    git(repo, "add", "one.py")
+    tree = git(repo, "write-tree")
+    detached = git(repo, "commit-tree", tree, "-p", file_remove, "-m", "unreferenced")
+    _claim(storage, "one.py::f", detached, "detached")
+    assert git(repo, "rev-parse", "HEAD") == file_remove
+    code, selected = run_cli(repo, db, file_remove + ".." + detached)
+    assert code == 0 and selected["commits"] == 1
+    assert selected["resolved_endpoints"] == [file_remove, detached]
+    assert {r["event_id"] for r in selected["items"] if r["event_id"]} == {"detached"}
+    assert selected["repository_coverage"]["outside_selected_range"] == 4
+    _, report = run_cli(repo, db, base + ".." + detached)
+    assert {r["event_id"]: r["verdict"] for r in report["items"] if r["event_id"]} == {
+        "fa": "verified", "fr": "verified", "a": "verified", "d": "verified", "detached": "verified",
+    }
+
+
+def test_unsafe_git_file_path_and_imported_revert_not_silently_hidden(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    path = "unsafe\x1b.txt"
+    create_repo(repo, {path: "old", "one.txt": "before"})
+    (repo / path).write_text("new")
+    (repo / "one.txt").write_text("after")
+    rev = commit(repo, "edit")
+    db = tmp_path / "fixture.db"
+    storage = SelvedgeStorage(db)
+    _claim(storage, path, rev, "unsafe")
+    _claim(storage, "one.txt", rev, "git-derived", "revert", agent="git-import")
+    _, report = run_cli(repo, db, rev)
+    assert not any(r["verdict"] == "verified" for r in report["items"])
+    assert any(r["reason"] == "unsafe_git_path" for r in report["items"])
+    assert next(r for r in report["items"] if r["event_id"] == "git-derived")["reason"] == "unsupported_claim"
+    assert report["repository_coverage"]["self_reported_git_import_rows"] == 1

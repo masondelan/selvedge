@@ -21,7 +21,8 @@ from .config import resolve_db_path
 from .models import VALID_CHANGE_TYPES, VALID_ENTITY_TYPES
 
 _NONCLAIMS = {"reject", "supersede"}
-_EDITS = {"add", "create", "modify", "remove", "delete"}
+_EDIT_KIND = {"add": "A", "create": "A", "modify": "M", "remove": "D", "delete": "D"}
+_EDITS = set(_EDIT_KIND)
 _HEX = re.compile(r"^[0-9a-fA-F]+$")
 _DIRECTIVE = re.compile(r"\b(?:noqa|type:\s*ignore|pylint|ruff|fmt|pyright|mypy)\b")
 
@@ -55,15 +56,16 @@ def _commit(repo: Path, revision: str) -> str:
                 revision + "^{commit}").decode().strip()
 
 
-def _revisions(repo: Path, expression: str) -> list[str]:
+def _revisions(repo: Path, expression: str) -> tuple[list[str], tuple[str, ...]]:
     if "..." in expression or expression.count("..") > 1:
         raise EvidenceError("Use a commit or a two-endpoint A..B range")
     if ".." not in expression:
-        return [_commit(repo, expression)]
+        oid = _commit(repo, expression)
+        return [oid], (oid,)
     first, last = expression.split("..")
     left, right = _commit(repo, first), _commit(repo, last)
-    return _git(repo, "rev-list", "--reverse", "--topo-order",
-                f"{left}..{right}").decode().splitlines()
+    return (_git(repo, "rev-list", "--reverse", "--topo-order",
+                 f"{left}..{right}").decode().splitlines(), (left, right))
 
 
 def _unsafe_text(value: str) -> bool:
@@ -284,6 +286,8 @@ class _Change:
     new_mode: str
     symbols: set[str] = field(default_factory=set)
     changed: set[str] = field(default_factory=set)
+    added: set[str] = field(default_factory=set)
+    removed: set[str] = field(default_factory=set)
     ambiguous: set[str] = field(default_factory=set)
     source_only: set[str] = field(default_factory=set)
     residual: bool = False
@@ -316,15 +320,17 @@ def _prepare(repo: Path, change: _Change, rename_possible: bool) -> None:
     if _unsafe_text(change.path):
         change.error = "unsafe_git_path"
         return
+    # A file path alone cannot turn a symlink/gitlink into a regular-file
+    # receipt. Check modes for every path, before the non-Python fast path.
+    if any(m not in {"000000", "100644", "100755"}
+           for m in (change.old_mode, change.new_mode)):
+        change.error = "unsupported_git_object"
+        return
     if rename_possible and change.status in {"A", "D"}:
         change.error = "possible_rename"
         return
     if not change.path.endswith(".py"):
         change.residual = True
-        return
-    if any(m not in {"000000", "100644", "100755"}
-           for m in (change.old_mode, change.new_mode)):
-        change.error = "unsupported_git_object"
         return
     try:
         old = b"" if change.old_mode == "000000" else _git(repo, "cat-file", "blob", change.old)
@@ -344,6 +350,8 @@ def _prepare(repo: Path, change: _Change, rename_possible: bool) -> None:
         name for name in change.symbols - change.ambiguous
         if before.symbols.get(name, []) != after.symbols.get(name, [])
     }
+    change.added = set(after.symbols) - set(before.symbols) - change.ambiguous
+    change.removed = set(before.symbols) - set(after.symbols) - change.ambiguous
     change.source_only = {
         name for name in change.symbols - change.ambiguous - change.changed
         if before.source_symbols.get(name, []) != after.source_symbols.get(name, [])
@@ -404,7 +412,8 @@ def _unchanged(repo: Path, commit: str, path: str, symbol: str) -> str:
 
 
 def _item(kind: str, commit: str, entity: str, event: str = "", reason: str = "") -> dict[str, str]:
-    return dict(verdict=kind, commit=commit, entity=entity, event_id=event, reason=reason)
+    return dict(verdict=kind, commit=commit, entity=entity, event_id=event, reason=reason,
+                binding="unprovenanced" if event else "not_applicable")
 
 
 def _report_commit(repo: Path, commit: str, events: list[dict[str, str]]) -> list[dict[str, str]]:
@@ -443,19 +452,31 @@ def _report_commit(repo: Path, commit: str, events: list[dict[str, str]]) -> lis
             result.append(_item("unresolvable" if error else "false_claim",
                                 commit, entity, eid, error or "unchanged_entity"))
             continue
-        if change.error == "possible_rename":
+        if change.error in {"unsafe_git_path", "possible_rename", "unsupported_git_object"}:
             result.append(_item("unresolvable", commit, entity, eid, change.error))
         elif not symbol:
-            covered_files.add(path)
-            result.append(_item("verified", commit, entity, eid))
+            # A regular-file path comparison does not require valid Python
+            # syntax. But contradictory add/delete/modify claims cannot
+            # account for a different Git edit kind. The entity was touched,
+            # so this is incomplete claim evidence, not "unchanged_entity".
+            if _EDIT_KIND[event["change_type"]] != change.status:
+                result.append(_item("unresolvable", commit, entity, eid, "change_kind_mismatch"))
+            else:
+                covered_files.add(path)
+                result.append(_item("verified", commit, entity, eid))
         elif change.error or symbol in change.ambiguous or symbol not in change.symbols:
             result.append(_item("unresolvable", commit, entity, eid,
                                 change.error or "missing_or_ambiguous_symbol"))
         elif symbol in change.source_only:
             result.append(_item("unresolvable", commit, entity, eid, "python_symbol_text_drift"))
         elif symbol in change.changed:
-            covered_symbols.add((path, symbol))
-            result.append(_item("verified", commit, entity, eid))
+            symbol_kind = ("A" if symbol in change.added else
+                           "D" if symbol in change.removed else "M")
+            if _EDIT_KIND[event["change_type"]] != symbol_kind:
+                result.append(_item("unresolvable", commit, entity, eid, "change_kind_mismatch"))
+            else:
+                covered_symbols.add((path, symbol))
+                result.append(_item("verified", commit, entity, eid))
         elif change.residual_source_changed:
             # Not every textual change outside our spans has an
             # unambiguous owner. Avoid a false accusation where raw
@@ -489,7 +510,7 @@ def _report_commit(repo: Path, commit: str, events: list[dict[str, str]]) -> lis
 def receipt_report(cwd: Path, revision: str, project: str | None = None) -> dict:
     """Report selected Git comparisons and explicitly unassigned event evidence."""
     repo = Path(os.fsdecode(_git(cwd, "rev-parse", "--show-toplevel").rstrip(b"\n")))
-    commits = _revisions(repo, revision)
+    commits, endpoints = _revisions(repo, revision)
     selected = set(commits)
     rows = _rows(repo, project)
     # A unique local prefix does not bind historical evidence to this
@@ -499,15 +520,23 @@ def receipt_report(cwd: Path, revision: str, project: str | None = None) -> dict
     oid_width = {"sha1": 40, "sha256": 64}.get(format_name)
     if oid_width is None:
         raise EvidenceError("Unsupported Git object format")
-    reachable = set(_git(repo, "rev-list", "--all", "HEAD", *commits[-1:]).decode().splitlines())
+    # The comparison set is the caller's explicit commit/range, even if
+    # unreferenced or HEAD is unborn. Other locally visible refs and both
+    # explicit endpoints are only a coverage bookkeeping universe, not
+    # evidence of event-to-commit origin or current-branch ancestry.
+    locally_visible = set(_git(repo, "rev-list", "--all", *endpoints).decode().splitlines()) | selected
     buckets: dict[str, list[dict[str, str]]] = defaultdict(list)
     items: list[dict[str, str]] = []
     excluded: Counter[str] = Counter()
     coverage: Counter[str] = Counter()
     scoped_ids: set[str] = set()
     for row in rows:
-        if row["agent"] == "git-import" or row["change_type"] in _NONCLAIMS:
-            excluded["git_derived" if row["agent"] == "git-import" else "nonclaims"] += 1
+        # "git-import" is a mutable attribution label, not provenance.
+        # Never let that unchecked label hide a supported edit claim.
+        if row["agent"] == "git-import":
+            coverage["self_reported_git_import_rows"] += 1
+        if row["change_type"] in _NONCLAIMS:
+            excluded["nonclaims"] += 1
             continue
         supported = (row["change_type"] in _EDITS and (row["entity_type"] == "file"
                      or (row["entity_type"] in {"function", "other"}
@@ -521,7 +550,7 @@ def receipt_report(cwd: Path, revision: str, project: str | None = None) -> dict
             reason = "missing_commit"
         elif _HEX.fullmatch(sha) and len(sha) < oid_width:
             reason = "abbreviated_commit_unbound"
-        elif len(sha) != oid_width or not _HEX.fullmatch(sha) or sha not in reachable:
+        elif len(sha) != oid_width or not _HEX.fullmatch(sha) or sha not in locally_visible:
             reason = "unmatched_or_ambiguous_commit"
         if reason:
             if supported:
@@ -529,7 +558,7 @@ def receipt_report(cwd: Path, revision: str, project: str | None = None) -> dict
             items.append(_item("unresolvable", "", row["entity_path"], row["id"], reason))
             continue
         if supported:
-            coverage["linked_claims"] += 1
+            coverage["locally_resolved_full_oid_claims"] += 1
             if sha not in selected:
                 coverage["outside_selected_range"] += 1
         buckets[sha].append(row)
@@ -549,6 +578,9 @@ def receipt_report(cwd: Path, revision: str, project: str | None = None) -> dict
         3 if counts["unresolvable"] else 0
     )
     return dict(mode="git-receipt-report-v1", revision=revision, commits=len(commits),
-                binding="full commit object ID; store provenance is not authenticated",
+                resolved_endpoints=list(endpoints),
+                scope="explicit selected commits; other locally visible refs/endpoints for coverage only",
+                binding="events.git_commit is an unprovenanced claim; no authenticated event linkage or authorship",
+                verified_meaning="diff match only",
                 items=items, counts=dict(counts), repository_coverage=dict(coverage),
                 excluded=dict(excluded), exit_code=code)

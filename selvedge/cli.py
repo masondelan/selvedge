@@ -535,11 +535,13 @@ def verify(strict, as_json, revision, project):
     """Run store checks or opt-in Git structural receipt reporting.
 
     With REVISION, compare an exact commit or A..B range against logged edit
-    claims in a frozen database snapshot. Full commit IDs compare object content;
-    this does not authenticate database origin or authorship. Python AST-equivalent
-    source drift or uncertain source ownership is incomplete evidence, not a false claim.
-    Revision exit codes: 0 clean, 1 confirmed discrepancy, 2 invalid/unavailable
-    evidence source, 3 incomplete evidence only. --strict applies to bare verify.
+    claims in a frozen database snapshot. "Verified" means diff match only:
+    stored event-to-commit linkage, database origin and authorship are unprovenanced.
+    Python AST-equivalent drift, uncertain ownership or inconsistent edit kinds
+    are incomplete evidence, not a false untouched-entity claim.
+    Revision exit codes: 0 no structural discrepancy in this report (not provenance
+    verification), 1 structural discrepancy, 2 invalid/unavailable evidence source,
+    3 incomplete evidence only. --strict applies to bare verify.
 
     \b
     Two tiers (no revision):
@@ -571,13 +573,13 @@ def verify(strict, as_json, revision, project):
         elif "error" in report:
             err_console.print(Text(report["error"]))
         else:
-            console.print(Text("Git receipt report (structural evidence, not authorship)"))
+            console.print(Text("Git receipt report: verified = diff match only; event linkage unprovenanced"))
             for item in report["items"]:
                 console.print(Text(
                     f"{item['verdict']} entity={_receipt_literal(item['entity'])} "
                     f"event={_receipt_literal(item['event_id'])} "
                     f"commit={_receipt_literal(item['commit'])} "
-                    f"reason={_receipt_literal(item['reason'])}"
+                    f"reason={_receipt_literal(item['reason'])} binding={item['binding']}"
                 ))
             console.print(Text(f"Counts: {report['counts']}"))
         sys.exit(report["exit_code"])

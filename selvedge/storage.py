@@ -614,29 +614,10 @@ class SelvedgeStorage:
             raise PermissionError("Storage was opened read_only")
 
     def _validate_read_only_schema(self) -> None:
-        from ._readonly_schema import REQUIRED_COLUMNS
-        from .migrations import MIGRATIONS
+        from ._readonly_schema import validate_read_only_schema
 
         with self._session() as conn:
-            try:
-                ledger = [(row["version"], row["name"]) for row in
-                          conn.execute("SELECT version, name FROM schema_migrations")]
-                actual = set(ledger)
-                expected = {(migration.version, migration.name) for migration in MIGRATIONS}
-                if actual != expected or len(ledger) != len(expected):
-                    raise ValueError("Unsupported read-only schema migration ledger")
-                for table, columns in REQUIRED_COLUMNS.items():
-                    kind = conn.execute("SELECT type, sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
-                    if kind is None or kind[0] != "table" or "VIRTUAL TABLE" in (kind[1] or "").upper():
-                        raise ValueError("Unsupported read-only schema table")
-                    # Historical ALTER TABLE migrations may append columns that
-                    # the fresh initializer places earlier. Reads address columns
-                    # by name (including SELECT * rows converted to mappings).
-                    present = {tuple(row)[1:] for row in conn.execute(f'PRAGMA table_info("{table}")')}
-                    if {column[1:] for column in columns} != present:
-                        raise ValueError("Unsupported read-only schema columns")
-            except sqlite3.DatabaseError as exc:
-                raise ValueError("Unsupported or invalid read-only database schema") from exc
+            validate_read_only_schema(conn)
 
     # ------------------------------------------------------------------
     # Internal helpers

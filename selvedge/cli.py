@@ -277,7 +277,7 @@ def cli(ctx: click.Context):
 
     # Both demo modes are disposable; export decides after option parsing
     # whether it is a read-only drift check or a normal export.
-    if ctx.invoked_subcommand not in ("demo", "export"):
+    if ctx.invoked_subcommand not in ("demo", "export", "verify"):
         _start_background_tasks()
 
 
@@ -516,18 +516,33 @@ def doctor(as_json, agent):
 # ---------------------------------------------------------------------------
 
 
+def _receipt_literal(value: str, max_chars: int = 160) -> str:
+    """Bound and quote caller/Git/database text before terminal rendering."""
+    quoted = json.dumps(value[:max_chars], ensure_ascii=True)
+    return quoted + (f" (+{len(value) - max_chars} chars)" if len(value) > max_chars else "")
+
+
 @cli.command()
+@click.argument("revision", required=False)
+@click.option("--project", default=None, help="Scope a Git receipt report to this project.")
 @click.option(
     "--strict",
     is_flag=True,
     help="Treat should-warn checks as failures too.",
 )
 @click.option("--json", "as_json", is_flag=True, help="Output raw JSON")
-def verify(strict, as_json):
-    """Run correctness checks against the Selvedge store.
+def verify(strict, as_json, revision, project):
+    """Run store checks or opt-in Git structural receipt reporting.
+
+    With REVISION, compare an exact commit or A..B range against logged edit
+    claims in a frozen database snapshot. Full commit IDs compare object content;
+    this does not authenticate database origin or authorship. Python AST-equivalent
+    source drift or uncertain source ownership is incomplete evidence, not a false claim.
+    Revision exit codes: 0 clean, 1 confirmed discrepancy, 2 invalid/unavailable
+    evidence source, 3 incomplete evidence only. --strict applies to bare verify.
 
     \b
-    Two tiers:
+    Two tiers (no revision):
       must_fail   — SQLite corruption, schema mismatch, invariant violations
                     (empty entity_path, unknown change_type, bad timestamps)
       should_warn — soft signals (singleton changesets, events past the
@@ -542,6 +557,33 @@ def verify(strict, as_json):
     should-warn tier means transient soft signals don't break the build.
     Add ``--strict`` once your team is comfortable promoting them.
     """
+    if revision is not None:
+        from .git_receipts import EvidenceError, receipt_report
+
+        if strict:
+            raise click.UsageError("--strict applies only to bare store verification")
+        try:
+            report = receipt_report(Path.cwd(), revision, project)
+        except EvidenceError as exc:
+            report = {"mode": "git-receipt-report-v1", "error": str(exc), "exit_code": 2}
+        if as_json:
+            click.echo(json.dumps(report, indent=2))
+        elif "error" in report:
+            err_console.print(Text(report["error"]))
+        else:
+            console.print(Text("Git receipt report (structural evidence, not authorship)"))
+            for item in report["items"]:
+                console.print(Text(
+                    f"{item['verdict']} entity={_receipt_literal(item['entity'])} "
+                    f"event={_receipt_literal(item['event_id'])} "
+                    f"commit={_receipt_literal(item['commit'])} "
+                    f"reason={_receipt_literal(item['reason'])}"
+                ))
+            console.print(Text(f"Counts: {report['counts']}"))
+        sys.exit(report["exit_code"])
+    if project is not None:
+        raise click.UsageError("--project requires a revision")
+    _start_background_tasks()
     db_path = get_db_path()
     results = verify_mod.run_checks(db_path)
     code = verify_mod.exit_code(results, strict=strict)

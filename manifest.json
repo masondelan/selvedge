@@ -53,100 +53,100 @@
     {
       "name": "log_change",
       "title": "Log a code change",
-      "description": "Record a change to a codebase entity.\n\nCall this immediately after making any meaningful change. The event is\nwritten to the local SQLite store and returned with its assigned id and\ntimestamp. If the reasoning fails the quality validator (empty, too\nshort, or a generic placeholder), or the entity_path doesn't match the\nusual shape for its entity_type, the result includes a `warnings`\narray — the event is still stored.\n\nRenames: pass the new path in `entity_path`, set `change_type=\"rename\"`,\nand pass the old path in `rename_from`. Selvedge then writes two events —\na `rename` on the old path and a `create` on the new path with\n`metadata.renamed_from` set — so the entity's history follows it. Example:\n\n    log_change(\n        entity_path=\"src/auth/session.py::login\",   # new path\n        change_type=\"rename\",\n        rename_from=\"src/auth.py::login\",            # old path\n        entity_type=\"function\",\n        reasoning=\"Split auth.py into an auth/ package; login moved.\",\n    )\n\nRejections: when you consider an approach and decide against it WITHOUT\nwriting the change, record the verdict with `change_type=\"reject\"` — the\nabandoned path is a first-class event, and the next agent's\n`prior_attempts` query finds it as a high-confidence (\"exact\") row\ninstead of re-deriving the dead end. Name what was rejected AND what was\nchosen instead, and record the condition that would invalidate the\nverdict. Example:\n\n    log_change(\n        entity_path=\"users.card_pan\",\n        change_type=\"reject\",\n        entity_type=\"column\",\n        reasoning=\"Rejected storing raw card PANs on the user row — \"\n                  \"went with provider tokens instead; PANs in our own \"\n                  \"DB put us in PCI scope.\",\n        stale_when=\"payment provider changed\",\n        expires_when=\"entity:deps/stripe:changes\",\n    )\n\nUse `change_type=\"revert\"` for the sibling case — the change WAS written\nand then rolled back (clearer than a plain remove).\n\nSuperseding a reverted decision: when a reverted change becomes correct\nagain (the constraint that killed it no longer holds), do NOT delete or\nedit history — log with `change_type=\"supersede\"` and the reason. The\nnew event links the prior revert (auto-resolved when `supersedes` is\nempty) and every read surface then reports the trail\ntried → reverted → re-opened. Never re-apply a reverted change without\nsuperseding it first.\n\nOn validation failure (invalid change_type, missing entity_path,\n`rename_from` set without change_type='rename', `supersedes` set without\nchange_type='supersede', a supersede with nothing to re-open, or an\n`expires_when` outside the closed grammar) the result is\n`{\"status\": \"error\", \"error\": \"...\"}` with no event written.",
+      "description": "Record a change to an entity in local SQLite immediately after meaningful work.\nReturns id/timestamp; weak reasoning (empty, short, generic) or unusual\nentity path/type yields warnings but still stores the event.\n\nRename: entity_path=NEW, rename_from=OLD, change_type=\"rename\". Writes\nold-path rename + new-path create with metadata.renamed_from; use that link\nto query OLD via blame/diff/prior_attempts. E.g. src/auth.py::login moves to\nsrc/auth/session.py::login (entity_type=\"function\").\n\nUse change_type=\"reject\" to record a verdict on an approach considered\nbut not implemented; prior_attempts finds an exact row.\nExplain rejected AND chosen approaches and invalidation condition. E.g.\nusers.card_pan: rejected raw PANs (PCI scope), chose provider tokens;\nstale_when=\"payment provider changed\",\nexpires_when=\"entity:deps/stripe:changes\". Use change_type=\"revert\" when\nthe change was written then rolled back (clearer than remove).\n\nWhen the constraint no longer holds, use change_type=\"supersede\" with\nthe reason before re-applying. Never delete/edit history; links old verdict and shows\ntried → reverted → reopened. Omitted supersedes auto-links latest removal.\n\nValidation errors return status=\"error\" + error; no event written:\ninvalid change_type, empty path, rename_from without rename, supersedes\nwithout supersede, nothing to reopen, invalid expires_when grammar (see fields).",
       "inputSchema": {
         "properties": {
           "entity_path": {
-            "description": "Dot/slash-notation path to the entity. Required and non-empty. Examples: 'users.email' (DB column), 'users' (DB table), 'src/auth.py::login' (function in file), 'src/auth.py' (file), 'api/v1/users' (API route), 'deps/stripe' (dependency), 'env/STRIPE_SECRET_KEY' (env variable).",
+            "description": "Required nonempty dot/slash entity path: 'users.email' (column), 'users' (table), 'src/auth.py::login' (function), 'src/auth.py' (file), 'api/v1/users' (route), 'deps/stripe' (dependency), 'env/STRIPE_SECRET_KEY' (env).",
             "title": "Entity Path",
             "type": "string"
           },
           "change_type": {
-            "description": "What kind of change. One of: add, remove, modify, rename, retype, create, delete, index_add, index_remove, migrate, revert (tried and rolled back), reject (considered and decided against, without writing the change), supersede (re-open a reverted decision). Invalid values are rejected — pick the closest match.",
+            "description": "One of add, remove, modify, rename, retype, create, delete, index_add, index_remove, migrate, revert (written then rolled back), reject (considered, decided against, not written), supersede (reopen a verdict). Invalid values rejected; pick closest valid type.",
             "title": "Change Type",
             "type": "string"
           },
           "diff": {
             "default": "",
-            "description": "The actual change — SQL migration text, code diff, or a human-readable description of what changed. Optional but strongly recommended for non-trivial changes.",
+            "description": "Actual SQL migration, code diff or human-readable change. Optional; strongly recommended for non-trivial changes.",
             "title": "Diff",
             "type": "string"
           },
           "entity_type": {
             "default": "other",
-            "description": "Category of entity. One of: column, table, file, function, class, endpoint, dependency, env_var, index, schema, config, other. Unknown values are coerced to 'other'.",
+            "description": "column, table, file, function, class, endpoint, dependency, env_var, index, schema, config, other. Unknown coerced to 'other'.",
             "title": "Entity Type",
             "type": "string"
           },
           "reasoning": {
             "default": "",
-            "description": "Why the change was made. Include the user's original request, the problem being solved, or any context that won't be obvious from the diff alone. Good example: 'User asked to add 2FA — needs phone number to send SMS verification codes.' Avoid generic placeholders like 'user request' or 'done' — these are flagged by the quality validator and returned in `warnings`.",
+            "description": "Why: user's request, problem, or context not obvious from diff. E.g. '2FA requested; need phone for SMS verification.' Generic 'user request'/'done' flagged in warnings.",
             "title": "Reasoning",
             "type": "string"
           },
           "agent": {
             "default": "",
-            "description": "Name/ID of the AI agent making the change (e.g. 'claude-code', 'cursor', 'copilot', 'human').",
+            "description": "Agent name/ID (e.g. claude-code, cursor, copilot, human).",
             "title": "Agent",
             "type": "string"
           },
           "session_id": {
             "default": "",
-            "description": "The agent session or conversation ID, if available.",
+            "description": "Agent session/conversation ID if available.",
             "title": "Session Id",
             "type": "string"
           },
           "git_commit": {
             "default": "",
-            "description": "The git commit hash this change will land in. Can be backfilled later via `selvedge backfill-commit` or the post-commit hook.",
+            "description": "Git hash this change lands in; backfill via selvedge backfill-commit or post-commit hook.",
             "title": "Git Commit",
             "type": "string"
           },
           "project": {
             "default": "",
-            "description": "Repository or project name. Useful when one DB tracks multiple projects.",
+            "description": "Repo/project name for multi-project DBs.",
             "title": "Project",
             "type": "string"
           },
           "changeset_id": {
             "default": "",
-            "description": "Optional grouping ID for related changes that belong to the same feature or task. Use a short slug like 'add-stripe-billing'. All events sharing a changeset_id can be queried together via the `changeset` tool.",
+            "description": "Short grouping slug for feature/task (e.g. add-stripe-billing); query all events with changeset.",
             "title": "Changeset Id",
             "type": "string"
           },
           "revisit_after": {
             "default": "",
-            "description": "Optional revisit date for an architectural decision (table, schema, dependency, config). An ISO date OR a relative offset from this event's timestamp (e.g. '90d', '6mo'). `stale_decisions` surfaces it once it passes, if the entity is still in active use. Leave empty otherwise.",
+            "description": "Architectural decision (table, schema, dependency, config) review: ISO date or offset from event timestamp ('90d','6mo'); stale_decisions surfaces when past due AND in active use. Empty otherwise.",
             "title": "Revisit After",
             "type": "string"
           },
           "expires_when": {
             "default": "",
-            "description": "Optional machine-checkable expiry condition for this decision. Closed grammar, validated at write time: 'library:NAME>=VERSION' (revisit when the named dependency reaches a version, e.g. 'library:django>=5.0'), 'entity:PATH:changes' (revisit when that entity next changes, e.g. 'entity:users.email:changes'), 'date:ISO' (revisit on a date, e.g. 'date:2027-01-01'), or 'manual:LABEL' (opaque label for human review; never auto-fires). `stale_decisions` evaluates these from local state — no network, no LLM — and flags 'expired' with the pattern that fired. Values outside the grammar are rejected.",
+            "description": "Validated closed grammar: 'library:NAME>=VERSION' (dependency version, e.g. 'library:django>=5.0'), 'entity:PATH:changes' (next change, e.g. 'entity:users.email:changes'), 'date:ISO' (e.g. 'date:2027-01-01'), 'manual:LABEL' (human review only, never auto-fires). stale_decisions flags expired with fired pattern from local state; no network/LLM. Other values rejected.",
             "title": "Expires When",
             "type": "string"
           },
           "constraint": {
             "default": "",
-            "description": "Optional: the testable principle behind the decision, kept queryable (e.g. 'card data in our own DB = PCI scope').",
+            "description": "Optional testable principle, queryable (e.g. card data in our DB = PCI scope).",
             "title": "Constraint",
             "type": "string"
           },
           "stale_when": {
             "default": "",
-            "description": "Optional: what would invalidate this decision (e.g. 'payment provider changed'). stale_decisions matches it against later events and flags 'review suggested' — surfacing only.",
+            "description": "Optional invalidation condition (e.g. payment provider changed); later keyword match => review suggested only.",
             "title": "Stale When",
             "type": "string"
           },
           "supersedes": {
             "default": "",
-            "description": "Id of the prior event this change overrides; only valid with change_type='supersede'. Empty auto-links the entity's most recent removal event (remove/delete/index_remove/revert/reject) — so after a standalone rejection it re-opens the rejection. Append-only — the old verdict is never edited, just derived as superseded.",
+            "description": "Prior event ID; only with change_type='supersede'. Empty auto-links entity's latest remove/delete/index_remove/revert/reject (including standalone rejection). Append-only: never edit old verdict, derive superseded.",
             "title": "Supersedes",
             "type": "string"
           },
           "rename_from": {
             "default": "",
-            "description": "The entity's previous path, when this change is a rename. Set it together with change_type='rename' and put the NEW path in entity_path. Selvedge records the dual-event rename pattern: a 'rename' event on the old path and a 'create' event on the new path whose metadata.renamed_from points back to the old one, so blame/diff/prior_attempts on the new path still see the history. Leave empty for any non-rename change.",
+            "description": "Previous path, only with change_type='rename'; entity_path=NEW. Old-path rename + new-path create (metadata.renamed_from points to OLD for history lookup). Empty otherwise.",
             "title": "Rename From",
             "type": "string"
           }
@@ -556,36 +556,36 @@
     {
       "name": "prior_attempts",
       "title": "Prior attempts on an entity",
-      "description": "Recall prior attempts BEFORE editing an entity.\n\nReturns event rows with source IDs/reasoning and an outcome trail:\nreverted, rejected (standalone reject), reopened (linked supersede), or\nactive. A standalone revert retains its own record. Explicit verdicts\nhave exact confidence; implicit removals use the proximity window.\nExact describes recorded provenance, not correctness. outcome_reasoning\nexplains the verdict; superseded_by and supersede_reasoning link its\nrevision; current_status describes the entity. match_type is exact,\nsubstring or fuzzy, with similarity for fuzzy matches.\n\nDefault rows preserve legacy keys and do not check chain integrity.\nClean no-match is []. Explicit fuzzy fallback can include a note row.\n\noutput_format=\"report-v1\" returns format=\"selvedge.prior-attempts/1\",\nevent-only attempts, query_status (matched/no_match), warnings and\nintegrity (intact/failed/unknown, scope=local_chain_snapshot, reason).\nThe bounded check uses the recall snapshot; it does not prove advice,\nidentity, authenticity or completeness. No-match is not approval. CLI\n--json-report returns the same report. Local, deterministic, no LLM call.",
+      "description": "Recall prior attempts BEFORE editing an entity.\nRows include source IDs/reasoning, outcome reverted/rejected (standalone\nreject)/reopened (linked supersede)/active; standalone revert keeps its ID.\nExplicit verdicts: exact confidence (recorded provenance, not correctness);\nimplicit removals: proximity window. outcome_reasoning explains verdict;\nsuperseded_by and supersede_reasoning link revision; current_status is entity\nstate. match_type=exact/substring/fuzzy (+ fuzzy similarity).\n\nDefault rows preserve legacy keys, no integrity check; clean no-match=[].\nFuzzy fallback can add a note row. report-v1 returns\nformat=\"selvedge.prior-attempts/1\", event-only attempts, query_status\n(matched/no_match), warnings, integrity (intact/failed/unknown,\nscope=local_chain_snapshot, reason). Bounded check on recall snapshot;\nnot proof of advice, identity, authenticity or completeness. No-match\nis not approval. CLI --json-report gives same report; local, deterministic,\nno LLM call.",
       "inputSchema": {
         "properties": {
           "entity_path": {
             "default": "",
-            "description": "The entity you're about to change. Exact path with prefix matching — 'users' also covers 'users.email'. Examples: 'src/auth.py::login', 'users.email', 'env/STRIPE_SECRET_KEY'. Provide this OR `description`.",
+            "description": "Exact entity or dotted prefix ('users' covers 'users.email'; e.g. 'src/auth.py::login', 'env/STRIPE_SECRET_KEY'). Provide this OR description (fuzzy can stand alone).",
             "title": "Entity Path",
             "type": "string"
           },
           "description": {
             "default": "",
-            "description": "Free-text description of what you're about to do, when you don't have an exact entity_path. Matched as a substring against prior reasoning, diffs, and entity paths. Provide this OR `entity_path` (entity_path takes precedence if both are given).",
+            "description": "Free-text planned change if no exact path; substring matches reasoning, diffs, paths. entity_path wins if both provided.",
             "title": "Description",
             "type": "string"
           },
           "fuzzy": {
             "default": "",
-            "description": "Optional semantic query: also return attempts on entities whose prior reasoning is similar to this text — catches renames (payment_token vs card_token). Rows are labeled match_type='fuzzy' with a similarity score; without the selvedge[semantic] extra it falls back to substring matching and says so in a leading note row.",
+            "description": "Optional semantic similarity to prior reasoning across entities (e.g. payment_token vs card_token). match_type='fuzzy' + similarity; without selvedge[semantic], substring fallback with leading note row.",
             "title": "Fuzzy",
             "type": "string"
           },
           "min_confidence": {
             "default": "proximity_high",
-            "description": "Confidence floor. 'proximity_high' (default) returns the high-signal rows: attempts closed by an explicit revert/reject (confidence 'exact' — always clears this floor, including standalone verdicts) plus attempts reverted within the window. Pass 'proximity_low' to also see the noisy tail (still-active changes and far-apart reverts).",
+            "description": "Default proximity_high includes explicit revert/reject (exact, including standalone) and implicit removals within window. proximity_low adds active and far-apart revert rows.",
             "title": "Min Confidence",
             "type": "string"
           },
           "window_minutes": {
             "default": 10080,
-            "description": "Proximity window in minutes for the add->remove revert heuristic — the tiebreaker for IMPLICIT removal types only. An attempt removed within this many minutes is 'proximity_high'; beyond it, 'proximity_low'. Attempts closed by an explicit revert/reject are 'exact' regardless of the window. Default 10080 (7 days).",
+            "description": "Implicit add→remove tiebreaker minutes (default 10080/7d): <=window proximity_high, beyond proximity_low. Explicit revert/reject exact regardless of window.",
             "maximum": 10080,
             "minimum": 1,
             "title": "Window Minutes",
@@ -593,7 +593,7 @@
           },
           "limit": {
             "default": 20,
-            "description": "Maximum number of results.",
+            "description": "Maximum results.",
             "maximum": 1000,
             "minimum": 1,
             "title": "Limit",
@@ -601,7 +601,7 @@
           },
           "output_format": {
             "default": "rows",
-            "description": "rows (default) or report-v1 for versioned query integrity, warnings and event-only attempts.",
+            "description": "rows (default) or report-v1 (versioned integrity, warnings, event-only attempts).",
             "title": "Output Format",
             "type": "string"
           }
@@ -644,30 +644,30 @@
     {
       "name": "stale_decisions",
       "title": "Stale decisions due for revisit",
-      "description": "Decisions due for a revisit — expired, past their date, or with a triggered stale condition.\n\nThree deterministic rules. Expiry-based (`flag=\"expired\"`): events whose\n`expires_when` condition fired, evaluated from local state only —\n`date:` against now, `entity:PATH:changes` against the event log,\n`library:NAME>=VERSION` against installed dist metadata; the pattern\nkind that fired is in `expired_pattern`. A `library:` condition whose\ndependency isn't locally observable surfaces as `flag=\"manual_review\"`\ninstead of a guess; `manual:LABEL` never auto-fires. Date-based\n(`flag=\"revisit_due\"`): events whose `revisit_after` has passed AND the\nentity is still live (queried via `blame`/`diff`/`prior_attempts` after\nthe decision, or its changeset saw later activity) — pure age alone\nnever surfaces. Condition-based (`flag=\"review_suggested\"`): events\nwhose `stale_when` text shares keywords with a LATER change event — the\nnamed invalidation evidence may have happened. Surfacing only: nothing\nis un-retired automatically; follow up with a `supersede` if the\ncondition really was triggered. A later `supersede` that re-opens the\ncandidate (explicit `supersedes` id, or the same id-less auto-link\n`prior_attempts` uses) drops it from this list; a same-path sibling\nthe supersede did not target still surfaces.\n\nEach result is the change event plus `flag`, `revisit_due`,\n`days_overdue`, `active_use_signals`, `matched_terms`,\n`matched_event_id`, `expires_status`, `expired_pattern`,\n`expires_detail`, and a one-line `stale_reason`. Date-due rows first,\nmost-overdue leading; filter by `entity_path`, `project`, or `agent`.\nTemplated and deterministic; no LLM call, no network.",
+      "description": "Decisions due for review, not automatic reversal. Three deterministic rules:\n\n- expired: expires_when fired; date: vs now, entity:PATH:changes vs\n  log, library:NAME>=VERSION vs installed distribution metadata.\n  expired_pattern names the kind. Unobservable library => manual_review;\n  manual:LABEL never auto-fires.\n- revisit_due: revisit_after passed AND active use (blame/diff/\n  prior_attempts query after decision or later changeset activity);\n  age alone is insufficient.\n- review_suggested: stale_when keywords match a LATER change event,\n  indicating possible invalidation. If confirmed, use supersede.\n\nLater supersede (explicit target id or same id-less auto-link as\nprior_attempts) removes only that candidate; same-path siblings still\nsurface. Each row is event + flag, revisit_due, days_overdue,\nactive_use_signals, matched_terms, matched_event_id, expires_status,\nexpired_pattern, expires_detail, one-line stale_reason.\nDate-due first, most overdue leading; filter by entity_path/project/agent.\nLocal, templated; no LLM or network.",
       "inputSchema": {
         "properties": {
           "entity_path": {
             "default": "",
-            "description": "Optional filter to a single entity or path prefix — 'users' also covers 'users.email'. Empty = every entity.",
+            "description": "Entity/dotted-prefix filter ('users' covers 'users.email'); empty = all.",
             "title": "Entity Path",
             "type": "string"
           },
           "project": {
             "default": "",
-            "description": "Optional filter to a specific project/repository.",
+            "description": "Optional project/repo filter.",
             "title": "Project",
             "type": "string"
           },
           "agent": {
             "default": "",
-            "description": "Optional filter to the agent that logged the decision.",
+            "description": "Optional logging-agent filter.",
             "title": "Agent",
             "type": "string"
           },
           "limit": {
             "default": 20,
-            "description": "Maximum number of results.",
+            "description": "Maximum results.",
             "maximum": 1000,
             "minimum": 1,
             "title": "Limit",

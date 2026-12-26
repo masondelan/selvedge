@@ -8,6 +8,16 @@ Selvedge uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- Opt-in MCP query-only startup profile (`selvedge-server --query-only` or
+  `SELVEDGE_MCP_PROFILE=query-only`) exposes the seven existing query tools
+  without registering `log_change`; invalid/conflicting settings fail before
+  serving. Default eight-tool behavior and query schemas are unchanged.
+  Queries can still initialize or migrate the database and record local audit
+  activity; this is not a database read-only mode or authorization boundary.
+  No new runtime dependency or schema migration. See
+  [setup and limits](docs/getting-started.md#optional-query-only-mcp-sessions).
+
 ## [0.3.21]
 
 ### Fixed

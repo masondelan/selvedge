@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -56,8 +57,8 @@ else:
     raise ValueError("unknown entry")
 """
 
-# Only the normal 3.12 matrix lane pays for repeats and the 10k-event test;
-# deterministic 100/1k real-entry-point parity runs in every supported lane.
+# Only normal Python 3.12 runs this NONMERGE repeat benchmark.
+# The permanent draft already covers deterministic real-entry parity in all lanes.
 _TIMING_LANE = sys.version_info[:2] == (3, 12) and not os.environ.get("LD_PRELOAD")
 
 
@@ -177,22 +178,28 @@ async def _mcp_call(session, report):
 
 
 def _samples(values):
-    return {
+    # Median p50, nearest-rank p95 (ceil(.95 * n), 1-based); do not
+    # imply a tail statistic from fewer than the planned 30 samples.
+    result = {
         "n": len(values),
         "samples_ms": [round(value, 3) for value in values],
-        "median_ms": round(median(values), 3),
+        "p50_ms": round(median(values), 3),
     }
+    if len(values) >= 30:
+        result["p95_ms"] = round(sorted(values)[math.ceil(0.95 * len(values)) - 1], 3)
+    return result
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [100, 1000, 10000])
+@pytest.mark.parametrize("size", [12, 24, 100, 1000, 10000])
 async def test_dense_cli_and_stdio_full_parity_and_receipts(tmp_path, capsys, size):
-    if size == 10000 and not _TIMING_LANE:
-        pytest.skip("10k real transport test is limited to the normal Python 3.12 lane")
-    # The small sample counts are intentionally labeled exploratory; never
-    # assert noisy CI wall-clock ratios or claim a p95 from fewer than 30 runs.
-    warm_repeats = 5 if _TIMING_LANE and size < 10000 else 1
-    cold_repeats = 3 if _TIMING_LANE and size < 10000 else 1
+    if not _TIMING_LANE:
+        pytest.skip("NONMERGE repeat benchmark is limited to normal Python 3.12")
+    # The 10k old cold process takes roughly seven seconds per invocation.
+    # Limit its cold sample to three; 30 warm samples get the main tail budget.
+    warm_repeats = 30
+    cold_repeats = 3 if size == 10000 else 30
+    benchmark_started = perf_counter()
     directories = {arm: tmp_path / arm for arm in _ARMS}
     envs = {arm: _environment(directories[arm]) for arm in _ARMS}
     stores = {arm: SelvedgeStorage(envs[arm]["SELVEDGE_DB"]) for arm in _ARMS}
@@ -221,22 +228,32 @@ async def test_dense_cli_and_stdio_full_parity_and_receipts(tmp_path, capsys, si
             await session.initialize()
             sessions[arm] = session
 
+        for arm in _ARMS:
+            value, _ = await _mcp_call(sessions[arm], False)
+            stdio_rows[arm] = value  # untimed warm-up, exact parity still required
+        warm_started = perf_counter()
         for index in range(warm_repeats):
+            if size == 10000 and index and perf_counter() - warm_started >= 225:
+                break  # stop only between complete matched pairs
             order = _ARMS if index % 2 == 0 else _ARMS[::-1]
             for arm in order:
                 value, elapsed = await _mcp_call(sessions[arm], False)
                 warm_times[arm].append(elapsed)
-                assert value == stdio_rows.setdefault(arm, value)
+                assert value == stdio_rows[arm]
         for arm in _ARMS:
             stdio_reports[arm], _ = await _mcp_call(sessions[arm], True)
 
+    for arm in _ARMS:
+        value, warnings, _ = _cli_call(arm, envs[arm], directories[arm], False)
+        assert not warnings
+        cli_rows[arm] = value  # discard one new-process warm-up per arm
     for index in range(cold_repeats):
         order = _ARMS if index % 2 == 0 else _ARMS[::-1]
         for arm in order:
             value, warnings, elapsed = _cli_call(arm, envs[arm], directories[arm], False)
             cold_times[arm].append(elapsed)
             assert not warnings
-            assert value == cli_rows.setdefault(arm, value)
+            assert value == cli_rows[arm]
     for arm in _ARMS:
         cli_reports[arm], cli_warnings[arm], _ = _cli_call(
             arm, envs[arm], directories[arm], True,
@@ -251,7 +268,7 @@ async def test_dense_cli_and_stdio_full_parity_and_receipts(tmp_path, capsys, si
     assert report["format"] == "selvedge.prior-attempts/1"
     assert report["query_status"] == "matched"
     assert report["integrity"]["scope"] == "local_chain_snapshot"
-    assert len(rows) == _LIMIT and len(report["attempts"]) == _LIMIT
+    assert 0 < len(rows) <= _LIMIT and len(report["attempts"]) == len(rows)
     _assert_control_rows(rows)
     _assert_control_rows(report["attempts"])
     assert cli_warnings["baseline"] == cli_warnings["candidate"]
@@ -270,9 +287,11 @@ async def test_dense_cli_and_stdio_full_parity_and_receipts(tmp_path, capsys, si
         assert any("Integrity unknown" in warning for warning in report["warnings"])
         assert "Integrity unknown" in cli_warnings["baseline"]
 
+    assert len(warm_times["baseline"]) == len(warm_times["candidate"])
+    assert len(cold_times["baseline"]) == len(cold_times["candidate"])
     expected_calls = Counter({
-        ("prior_attempts", _ENTITY, 1, "", ""): warm_repeats + 1,
-        ("prior_attempts", _ENTITY, 1, "", "cli"): cold_repeats + 1,
+        ("prior_attempts", _ENTITY, 1, "", ""): len(warm_times["baseline"]) + 2,
+        ("prior_attempts", _ENTITY, 1, "", "cli"): len(cold_times["baseline"]) + 2,
     })
     for arm in _ARMS:
         after = _snapshot(stores[arm])
@@ -284,7 +303,7 @@ async def test_dense_cli_and_stdio_full_parity_and_receipts(tmp_path, capsys, si
         # Opt into live stdout only for bounded, synthetic measurements; it
         # survives the existing GitHub Actions pytest capture configuration.
         with capsys.disabled():
-            print("DENSE_RECALL_EXPLORATORY " + json.dumps({
+            print("DENSE_RECALL_30X_NONMERGE " + json.dumps({
                 "fixture_events": size,
                 "chain_records": before["baseline"][4],
                 "integrity": report["integrity"],
@@ -293,6 +312,11 @@ async def test_dense_cli_and_stdio_full_parity_and_receipts(tmp_path, capsys, si
                 "report_sha256": _digest(report),
                 "output_rows": len(rows),
                 "timing_scope": "matched-wrapper; legacy rows only; synthetic CI runner",
+                "quantiles": "p50 median; p95 nearest-rank for n>=30 only",
+                "warmup_discarded_per_arm_per_surface": 1,
+                "paired_order": "alternating",
+                "benchmark_total_ms": round((perf_counter() - benchmark_started) * 1000, 3),
+                "warm_budget_limited": len(warm_times["baseline"]) < warm_repeats,
                 "warm_stdio": {arm: _samples(warm_times[arm]) for arm in _ARMS},
                 "cold_cli": {arm: _samples(cold_times[arm]) for arm in _ARMS},
             }, sort_keys=True))

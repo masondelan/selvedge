@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from selvedge import explorer_snapshot as explorer
+from selvedge.backup import create_backup
 from selvedge.models import ChangeEvent
 from selvedge.storage import SelvedgeStorage
 
@@ -422,3 +423,54 @@ def test_independent_scope_check_rejects_bad_selection(tmp_path, monkeypatch):
     assert caught.value.code == "scope"
     assert "FOREIGN_SENTINEL" not in str(caught.value)
     assert _tree(tmp_path) == before
+
+
+@requires_projection
+def test_existing_backup_produces_closed_snapshot_from_committed_wal(tmp_path):
+    """Producer is explicit and separate; the Explorer never opens the live DB."""
+    source = tmp_path / "repo" / ".selvedge" / "selvedge.db"
+    source.parent.mkdir(parents=True)
+    storage = SelvedgeStorage(source)
+    snapshot = tmp_path / "explicit-export.db"
+    with closing(sqlite3.connect(source)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        base_before = source.read_bytes()
+        storage.log_event_batch([
+            _event("commit-reject", minute=1),
+            _event("commit-revision", kind="supersede", supersedes="commit-reject", minute=2),
+            _event("FOREIGN_SENTINEL", project="other", actor="FOREIGN_SENTINEL_ACTOR", minute=3),
+        ])
+        wal = source.with_name(source.name + "-wal")
+        # An open independent connection prevents closing the last WAL handle.
+        # The rows really are committed but absent from the base file.
+        assert wal.stat().st_size > 32 and source.read_bytes() == base_before
+        assert writer.execute("SELECT count(*) FROM events").fetchone()[0] == 3
+        result = create_backup(source, output=snapshot)
+        assert result.output_path == snapshot and result.pruned == []
+        assert result.bytes_written == snapshot.stat().st_size
+        assert snapshot.read_bytes()[18:20] == b"\\x01\\x01"
+        for suffix in ("-wal", "-shm", "-journal", ".part"):
+            assert not snapshot.with_name(snapshot.name + suffix).exists()
+        assert not (source.parent / "backups").exists()
+        assert not (source.parent.parent / ".gitignore").exists()
+        # A trusted caller explicitly selected this output and project.
+        # Producer effects (SQLite WAL sidecars) are not claimed read-only;
+        # only the separate consumer is checked for zero source content writes.
+        before = _tree(tmp_path)
+        projection = _read(snapshot, repo=source.parent.parent)
+        assert [row["id"] for row in projection["events"]] == [
+            "commit-revision", "commit-reject",
+        ]
+        assert projection["links"] == [{
+            "from": "commit-revision", "to": "commit-reject", "kind": "recorded_supersession",
+        }]
+        assert projection["total_matching"] == 2
+        assert "FOREIGN_SENTINEL" not in json.dumps(projection)
+        assert projection["scope"]["repository_provenance"] == "unverified"
+        with pytest.raises(explorer.ExplorerError) as caught:
+            _read(source)
+        assert caught.value.code == "live_source"
+        assert _tree(tmp_path) == before
+        assert writer.execute("SELECT count(*) FROM events").fetchone()[0] == 3

@@ -367,3 +367,30 @@ def test_duplicate_null_legacy_removal_ids_preserve_fallback(tmp_path):
     with storage._session() as conn:
         assert conn.execute("SELECT COUNT(*) FROM events WHERE id IS NULL").fetchone()[0] == 2
     _assert_parity(storage, entity_path="legacy", min_confidence="proximity_low", limit=1000)
+
+@pytest.mark.parametrize(("removals", "attempts", "expected_bisect_calls"), [
+    (15, 17, 0),
+    (16, 16, 16),
+])
+def test_dense_index_boundary(tmp_path, monkeypatch, removals, attempts, expected_bisect_calls):
+    storage = SelvedgeStorage(tmp_path / "cutoff.db")
+    rows = [
+        (f"a{i}", _timestamp(i), "cutoff", "add", "attempt", "", "")
+        for i in range(attempts)
+    ]
+    rows.extend(
+        (f"r{i}", _timestamp(100 + i), "cutoff", "reject", "rejected", "", "")
+        for i in range(removals)
+    )
+    _insert(storage, rows)
+    called = 0
+    bisect = storage_module.bisect_left
+
+    def counted(keys, value):
+        nonlocal called
+        called += 1
+        return bisect(keys, value)
+
+    monkeypatch.setattr(storage_module, "bisect_left", counted)
+    _assert_parity(storage, entity_path="cutoff", min_confidence="proximity_low", limit=1000)
+    assert called == expected_bisect_calls

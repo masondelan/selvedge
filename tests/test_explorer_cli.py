@@ -326,6 +326,161 @@ def test_observed_directory_rename_after_successful_write_is_failure(selected, m
     assert stat.S_IMODE(stub.stat().st_mode) == 0o600
 
 
+# The export filesystem contract is independent of SQLite deserialize.
+# These controls use an explicit synthetic projection and fixed inert HTML
+# on supported POSIX hosts (including 3.10); they do not exercise or imply
+# snapshot or renderer compatibility. Real entrypoint tests above still
+# require the real projection/renderer and keep their unsupported-host gate.
+@pytest.fixture
+def writer_only(selected, monkeypatch):
+    _, repo, snapshot, output = selected
+    projection = {
+        "state": "matched",
+        "shown": 1,
+        "total_matching": 1,
+        "omitted_by_limit": 0,
+        "omitted_by_budget": 0,
+        "recorded_evidence_shown": 1,
+    }
+    html = b"<!doctype html><html><body>writer control</body></html>"
+
+    def project(**kwargs):
+        assert kwargs["repo"] == repo
+        assert kwargs["snapshot"] == snapshot
+        assert kwargs["project"] == "P"
+        assert kwargs["closed_snapshot"] is True
+        return projection
+
+    def render(value):
+        assert value is projection
+        return html
+
+    monkeypatch.setattr(exporter, "read_explorer_snapshot", project)
+    monkeypatch.setattr(exporter, "render_explorer_html", render)
+    return repo, snapshot, output, html
+
+
+@requires_paths
+def test_writer_only_success_short_chunks(writer_only, monkeypatch):
+    repo, snapshot, output, html = writer_only
+    actual_write = os.write
+
+    def chunk(fd, data):
+        return actual_write(fd, data[:7])
+
+    monkeypatch.setattr(os, "write", chunk)
+    result = _call(repo, snapshot, output)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert output.read_bytes() == html
+    assert stat.S_IMODE(output.stat().st_mode) == 0o600
+    assert json.loads(result.output)["bytes_written"] == len(html)
+
+
+@requires_paths
+def test_writer_only_zero_progress(writer_only, monkeypatch):
+    repo, snapshot, output, _ = writer_only
+    monkeypatch.setattr(os, "write", lambda _fd, _data: 0)
+    receipt = _expect(_call(repo, snapshot, output), "output_write_failed", 3)
+    assert receipt["incomplete_output_possible"] is True
+    assert output.read_bytes() == b""
+
+
+@requires_paths
+@pytest.mark.parametrize("change", ["leaf", "parent", "repo", "permissions"])
+def test_writer_only_post_write_revalidation(writer_only, monkeypatch, change):
+    repo, snapshot, output, _ = writer_only
+    actual_write = exporter._write_all
+    moved = None
+
+    def write_then_change(fd, data):
+        nonlocal moved
+        actual_write(fd, data)
+        if change == "leaf":
+            moved = output.with_name("moved.html")
+            output.rename(moved)
+            output.write_bytes(b"UNRELATED")
+        elif change == "parent":
+            relocated = repo / "relocated"
+            output.parent.rename(relocated)
+            output.parent.mkdir(mode=0o700)
+            output.parent.chmod(0o700)
+            output.write_bytes(b"UNRELATED")
+            moved = relocated / output.name
+        elif change == "repo":
+            repo.rename(repo.with_name("old-repo"))
+            repo.mkdir()
+            moved = output
+        else:
+            os.fchmod(fd, 0o400)
+            moved = output
+
+    monkeypatch.setattr(exporter, "_write_all", write_then_change)
+    receipt = _expect(_call(repo, snapshot, output), "output_write_failed", 3)
+    assert receipt["incomplete_output_possible"] is True
+    assert moved is not None
+    assert moved.read_bytes() == b""
+    if change in ("leaf", "parent"):
+        assert output.read_bytes() == b"UNRELATED"
+
+
+@requires_paths
+def test_writer_only_concurrent_no_clobber(writer_only, monkeypatch):
+    repo, snapshot, output, html = writer_only
+
+    def render(_projection):
+        # A separate producer claims the name after preflight.
+        output.write_bytes(b"UNRELATED")
+        return html
+
+    monkeypatch.setattr(exporter, "render_explorer_html", render)
+    _expect(_call(repo, snapshot, output), "output_exists", 3)
+    assert output.read_bytes() == b"UNRELATED"
+
+
+@requires_paths
+@pytest.mark.parametrize("mode", ["throw", "empty", "moved_repo", "moved_parent"])
+def test_writer_only_pre_write_failure(writer_only, monkeypatch, mode):
+    repo, snapshot, output, html = writer_only
+
+    def render(_projection):
+        if mode == "throw":
+            raise exporter.ExplorerRenderError("test-only renderer")
+        if mode == "empty":
+            return b""
+        if mode == "moved_repo":
+            repo.rename(repo.with_name("previous"))
+            repo.mkdir()
+        else:
+            output.parent.rename(output.parent.with_name("previous"))
+            output.parent.mkdir(mode=0o700)
+            output.parent.chmod(0o700)
+        return html
+
+    monkeypatch.setattr(exporter, "render_explorer_html", render)
+    code, status = {
+        "throw": ("render_error", 5),
+        "empty": ("render_error", 5),
+        "moved_repo": ("source_changed", 3),
+        "moved_parent": ("output_changed", 3),
+    }[mode]
+    _expect(_call(repo, snapshot, output), code, status)
+    assert not output.exists()
+
+
+@requires_paths
+def test_writer_only_unsafe_ancestor(writer_only):
+    repo, snapshot, output, _ = writer_only
+    ancestor = output.parent.parent / "shared"
+    ancestor.mkdir(mode=0o777)
+    ancestor.chmod(0o777)
+    private = ancestor / "private"
+    private.mkdir(mode=0o700)
+    private.chmod(0o700)
+    target = private / "export.html"
+    _expect(_call(repo, snapshot, target), "unsafe_output_parent", 3)
+    assert not target.exists()
+
+
 def test_existing_status_still_uses_normal_background(tmp_path, monkeypatch):
     monkeypatch.setenv("SELVEDGE_DB", str(tmp_path / "ordinary.sqlite"))
     seen = []

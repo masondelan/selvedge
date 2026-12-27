@@ -21,6 +21,7 @@ WHEELS = {
     "mcp==1.30.0": "666edb5009503e1047c9d60346a756f94b261f05cc2625f23d41c728ffc484d0",
     "agent-framework-core==1.29.0": "aee12a887e0b27e19e317808a779d32c39eaf57502dc42d46eb8aa744b54db77",
     "mcp==2.4.1": "172d0b4eca9ec477363d66482792d4f94fffed40d63983403bf4ed9d179f0681",
+    "tenacity==9.1.4": "6095a360c919085f28c6527de529e76a06ad89b23659fa881ae0649b867a9d55",
 }
 
 
@@ -83,7 +84,7 @@ def test_maf_public_release_probe(tmp_path, request):
             "SELVEDGE_NO_UPDATE_CHECK": "1", "OTEL_SDK_DISABLED": "true",
         }
         server = prepare(work, env, "server", ["selvedge==0.3.22", "mcp==1.30.0"])
-        client = prepare(work, env, "client", ["agent-framework-core==1.29.0", "mcp==2.4.1"])
+        client = prepare(work, env, "client", ["agent-framework-core==1.29.0", "mcp==2.4.1", "tenacity==9.1.4"])
         probe = ROOT / "tests" / "maf_release_probe.py"
         output = run([str(client), "-I", str(probe), str(server), str(work)], work, env, timeout=120)
         assert "MAF_PROBE_PASS" in output

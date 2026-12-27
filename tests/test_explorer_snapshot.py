@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 from contextlib import closing
 from copy import deepcopy
 from html.parser import HTMLParser
@@ -617,3 +618,33 @@ def test_renderer_refuses_inconsistent_or_extra_row_data_and_enforces_cap(tmp_pa
     monkeypatch.setattr(explorer_render, "MAX_HTML_BYTES", 100)
     with pytest.raises(ExplorerRenderError):
         render_explorer_html(good)
+
+
+@requires_projection
+@pytest.mark.skipif(
+    sys.version_info[:2] != (3, 12) or bool(os.environ.get("LD_PRELOAD")),
+    reason="Emit one synthetic browser artifact in the ordinary Python 3.12 lane",
+)
+def test_export_explorer_synthetic_browser_artifact(tmp_path, capsys):
+    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+        _event("a", minute=1, reason="Keep CSV as default. UNIQUE_NEGATIVE_NEEDLE."),
+        _event("revision-a", kind="supersede", supersedes="a", minute=2,
+               reason="Revisit based on synthetic test. UNIQUE_REVISION_NEEDLE."),
+        _event("unresolved", kind="supersede", supersedes="foreign", minute=3,
+               reason='Synthetic hostile </script><img src="https://invalid.example/x"> & \u202e'),
+        _event("foreign", project="other", actor="FOREIGN_SENTINEL_ACTOR"),
+        _event("other", kind="modify", entity="app.other", minute=4,
+               reason="Ordinary recorded change. UNIQUE_OTHER_NEEDLE."),
+    ])
+    projection = _read(snapshot)
+    document = render_explorer_html(projection)
+    assert len(document) <= 25 * 1024
+    assert b"FOREIGN_SENTINEL_ACTOR" not in document
+    digest = hashlib.sha256(document).hexdigest()
+    data = base64.b64encode(document).decode("ascii")
+    chunks = [data[i:i + 1024] for i in range(0, len(data), 1024)]
+    with capsys.disabled():
+        print(f"EXPLORER_BROWSER_ARTIFACT_V1 bytes={len(document)} sha256={digest} chunks={len(chunks)}")
+        for i, chunk in enumerate(chunks):
+            print(f"EXPLORER_HTML_CHUNK_{i:03d} {chunk}")
+        print("EXPLORER_BROWSER_ARTIFACT_END")

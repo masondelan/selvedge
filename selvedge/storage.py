@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 import uuid
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -1889,6 +1890,28 @@ class SelvedgeStorage:
             supersede_events = [e for e in events if e["change_type"] == "supersede"]
             path_status = _derive_path_status(events)
 
+            # A dense path can otherwise scan every removal for every
+            # attempt (and every id-less supersede). Small paths keep the
+            # original scan to avoid building an index they do not need.
+            # The SQL order is lexical, so legacy mixed-offset/precision
+            # timestamps may not be chronological. Never sort those rows:
+            # the original walk deliberately selects in SQL order.
+            removal_times: list[datetime] | None = None
+            # Conservative cutoff: the work estimate cannot reach 4096
+            # on paths with <=127 rows, keeping ordinary histories on the
+            # legacy scan while indexing genuinely dense timelines.
+            dense = len(removals) * max(1, len(events) - len(removals)) >= 4096
+            if dense:
+                try:
+                    parsed = [_parse_iso(rm["timestamp"]) for rm in removals]
+                    if all(a <= b for a, b in zip(parsed, parsed[1:], strict=False)):
+                        removal_times = parsed
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    # Preserve the legacy scan's lazy error behavior. An
+                    # invalid tail may never be reached by a first-match
+                    # attempt, so building the index must not raise.
+                    pass
+
             # Resolve each ID-LESS supersede to the single removal it
             # re-opens: the most recent removal at its write time — the same
             # rule log_supersede's auto-link applies (GitHub issue #30: the
@@ -1900,20 +1923,40 @@ class SelvedgeStorage:
             for s in supersede_events:
                 if s["supersedes"]:
                     continue
-                linked = _idless_supersede_target_id(removals, s["timestamp"])
+                if removal_times is None:
+                    linked = _idless_supersede_target_id(removals, s["timestamp"])
+                else:
+                    index = bisect_right(removal_times, _parse_iso(s["timestamp"])) - 1
+                    linked = removals[index]["id"] if index >= 0 else ""
                 if linked:
                     idless_targets[s["id"]] = linked
+
+            # Match next(...) in original order, not the last supersede.
+            # Retain the original scanner for unusual legacy removal IDs:
+            # the old comparison can match an empty or NULL target.
+            first_supersedes: dict[str, dict] | None = None
+            if dense and all(
+                isinstance(rm["id"], str) and rm["id"] for rm in removals
+            ):
+                first_supersedes = {}
+                for s in supersede_events:
+                    for target in (s["supersedes"], idless_targets.get(s["id"])):
+                        if isinstance(target, str) and target:
+                            first_supersedes.setdefault(target, s)
 
             def _superseding_of(
                 closed: dict,
                 supersede_events: list[dict] = supersede_events,
                 idless_targets: dict[str, str] = idless_targets,
+                first_supersedes: dict[str, dict] | None = first_supersedes,
             ) -> dict | None:
                 """The supersede that re-opens ``closed``, or None.
 
                 An explicit id-link only re-opens ITS removal; an id-less
                 supersede only re-opens the one removal it resolves to.
                 """
+                if first_supersedes is not None:
+                    return first_supersedes.get(closed["id"])
                 return next(
                     (
                         s
@@ -1930,14 +1973,18 @@ class SelvedgeStorage:
                 if e["change_type"] in _REMOVAL_CHANGE_TYPES:
                     continue  # removals surface via the attempt they close
                 attempt_ts = _parse_iso(e["timestamp"])
-                closing = next(
-                    (
-                        rm
-                        for rm in removals
-                        if _parse_iso(rm["timestamp"]) >= attempt_ts
-                    ),
-                    None,
-                )
+                if removal_times is None:
+                    closing = next(
+                        (
+                            rm
+                            for rm in removals
+                            if _parse_iso(rm["timestamp"]) >= attempt_ts
+                        ),
+                        None,
+                    )
+                else:
+                    index = bisect_left(removal_times, attempt_ts)
+                    closing = removals[index] if index < len(removals) else None
                 if closing is not None:
                     closing_ids.add(closing["id"])
                 paired.append((e, closing))

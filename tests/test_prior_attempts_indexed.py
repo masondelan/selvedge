@@ -342,3 +342,28 @@ def test_dense_parse_count_is_subquadratic(tmp_path, monkeypatch):
     actual = storage.get_prior_attempts(entity_path="x", limit=1000)
     assert actual == expected
     assert calls * 20 < baseline_calls
+
+def test_legacy_naive_and_aware_timestamp_order(tmp_path):
+    storage = SelvedgeStorage(tmp_path / "naive-aware.db")
+    rows = _history("legacy", random.Random(101), 48)
+    rows[0] = ("rm-naive", "2026-01-01T00:00:00", "legacy", "reject", "naive", "", "")
+    rows[3] = (
+        "rm-aware", "2026-01-01T00:01:00+02:00", "legacy", "reject", "aware", "", "",
+    )
+    rows[6] = ("rm-z", "2026-01-01T00:02:00Z", "legacy", "revert", "UTC", "", "")
+    rows[1] = ("a-naive", "2026-01-01T00:00:00.000000", "legacy", "add", "try", "", "")
+    _insert(storage, rows)
+    _assert_parity(storage, entity_path="legacy", min_confidence="proximity_low", limit=1000)
+
+
+def test_duplicate_null_legacy_removal_ids_preserve_fallback(tmp_path):
+    storage = SelvedgeStorage(tmp_path / "null-ids.db")
+    rows = _history("legacy", random.Random(202), 48)
+    # SQLite's rowid table permits multiple NULL values in a TEXT PRIMARY KEY.
+    # The original idless lookup's absent dict value can match a NULL id.
+    rows[0] = (None, _timestamp(10000), "legacy", "reject", "null one", "", None)
+    rows[3] = (None, _timestamp(10001), "legacy", "revert", "null two", "", "")
+    _insert(storage, rows)
+    with storage._session() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM events WHERE id IS NULL").fetchone()[0] == 2
+    _assert_parity(storage, entity_path="legacy", min_confidence="proximity_low", limit=1000)

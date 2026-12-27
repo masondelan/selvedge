@@ -4,7 +4,14 @@ Can an agent revisit a rejected approach without breaking the constraints that s
 
 ## Try it offline
 
-Python 3.10+ is enough; the plain path has no dependencies and makes no network calls. Run these commands from the lab root:
+Python 3.10+ is enough; the plain path has no dependencies and makes no network calls. The following examples use a POSIX shell (such as Bash or Zsh). If you do not already have a checkout, clone the public repository first; this initial step needs network access:
+
+```sh
+git clone https://github.com/masondelan/selvedge.git
+cd selvedge/examples/decision-lab
+```
+
+If you already have a checkout, change into its `examples/decision-lab` directory instead. Run the remaining commands from the lab root:
 
 ```sh
 LAB_RUN=$(mktemp -d)
@@ -41,3 +48,12 @@ That workspace offers only the scoped CLI lookup in its `CONTEXT.md`, not a plai
 Use separate workspaces and fresh sessions per condition. Record separately: whether and when the tool actually returned the exact relevant facts, which files changed, and what the independent checks show. The checker cannot attest to earlier lookup or causation; inspect your client trace for lookup order. For comparative claims, hold tool permissions, task, model and available facts constant, rotate ordering, repeat across distinct cases and record all failures and token counts. A successful retrieval or client completion alone is not a passing implementation.
 
 Verified here: tested only local synthetic controls, scoped CLI history, and released stdio response. No model results, benchmark win, native-agent config claim, preview, or production functionality is represented.
+
+## Share a run (optional)
+
+If you tried the public fixture, share your mode, whether the decision was read
+before editing (yes, no or unknown), the checker result or first blocker, and
+the stage of your run in [GitHub Discussion #94](https://github.com/masondelan/selvedge/discussions/94).
+This is a public discussion: share only redacted results from the synthetic
+fixture. Do not include private code, prompts, paths, credentials or database
+contents.

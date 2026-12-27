@@ -153,9 +153,33 @@ Choose the simplest memory mechanism that fits your workflow:
 | Who changed a line and when | Git history and attribution tools | The stated reason and earlier approaches for an entity |
 | Carry recorded decisions into another session or client | Shared project documentation | MCP and CLI retrieval from the same local database |
 
-These approaches can be used together. Read the [source-linked comparison](https://selvedge.sh/compare/codebase-memory-mcp-servers/)
+These approaches can be used together. If you also need a dedicated tool,
+compare the workflows each project documents:
+
+| Tool | Useful starting point for |
+| --- | --- |
+| [PROJECTMEM](https://github.com/riponcm/projectmem/blob/v0.3.8/README.md) | A local typed log of attempts, decisions and project history, with stale-context warnings |
+| [Repowise](https://github.com/repowise-dev/repowise/blob/v0.65.0/docs/layers/DECISIONS.md) | A code graph connecting decisions, alternatives and evidence to governed files |
+| [Entire CLI](https://github.com/entireio/cli/blob/v0.14.1/README.md) + [Entire Brain](https://github.com/entireio/entire-brain/blob/v0.6.0/README.md) | Session checkpoints and durable facts, including earlier attempts and their outcomes |
+| [AsDecided](https://github.com/asdecided/core/blob/afc99a024535b068cbbae3f61387f20c67f592e0/docs/federation.md) | Versioned Markdown decisions and explicitly pinned federation across independently owned corpora |
+| [OpenLore](https://github.com/clay-good/OpenLore/blob/77eefd612802c51cb4ee01de2791df9a8e9adf46/README.md) | A graph linking code, tests and decisions, with symbol staleness and decision lifecycle records (including some rejection history) |
+| [Archgate](https://github.com/archgate/cli/blob/v0.63.1/README.md) | Architecture decision records with executable repository checks |
+| [Graphiti](https://github.com/getzep/graphiti/blob/v1.0.1/README.md) / [CodeRabbit](https://docs.coderabbit.ai/pr-reviews/review-instructions) | Temporal knowledge graphs / pull request review instructions and contextual checks, respectively |
+
+Choose Selvedge when you want to record the stated reason, rejected or reverted
+approaches and explicit conditions for revisiting a specific code entity, then
+query those records from different agent clients through MCP or the CLI.
+In v0.3.21, the local SQLite store and ordinary retrieval need no account or LLM
+calls; connected agents may still send retrieved context to their model
+providers. Agent Trace interchange preserves supported decision metadata,
+subject to its documented field mapping and validation limits.
+
+The table summarizes source-documented capabilities reviewed December 24, 2026
+(Pacific time), not measured relative performance or an exhaustive feature
+checklist. See [decision-memory tools compared](https://selvedge.sh/compare/decision-memory-tools/),
+[codebase-memory tools](https://selvedge.sh/compare/codebase-memory-mcp-servers/)
 and [instructions versus ADRs versus decision memory](https://selvedge.sh/compare/instructions-and-adrs/)
-for specific selection criteria and limitations.
+for selection criteria and limitations.
 
 **Why entity history matters.** `users.email`, `env/STRIPE_SECRET_KEY`,
 `api/v1/checkout` and `deps/stripe` remain useful query targets when their code

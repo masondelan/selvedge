@@ -450,7 +450,7 @@ def test_existing_backup_produces_closed_snapshot_from_committed_wal(tmp_path):
         result = create_backup(source, output=snapshot)
         assert result.output_path == snapshot and result.pruned == []
         assert result.bytes_written == snapshot.stat().st_size
-        assert snapshot.read_bytes()[18:20] == b"\\x01\\x01"
+        assert snapshot.read_bytes()[18:20] == bytes((1, 1))
         for suffix in ("-wal", "-shm", "-journal", ".part"):
             assert not snapshot.with_name(snapshot.name + suffix).exists()
         assert not (source.parent / "backups").exists()

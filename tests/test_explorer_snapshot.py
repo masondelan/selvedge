@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
 import sqlite3
 from contextlib import closing
+from copy import deepcopy
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
 
 from selvedge import explorer_snapshot as explorer
 from selvedge.backup import create_backup
+from selvedge.explorer_render import ExplorerRenderError, render_explorer_html
 from selvedge.models import ChangeEvent
 from selvedge.storage import SelvedgeStorage
 
@@ -474,3 +478,138 @@ def test_existing_backup_produces_closed_snapshot_from_committed_wal(tmp_path):
         assert caught.value.code == "live_source"
         assert _tree(tmp_path) == before
         assert writer.execute("SELECT count(*) FROM events").fetchone()[0] == 3
+
+
+class _RenderedHTML(HTMLParser):
+    def __init__(self, document):
+        super().__init__(convert_charrefs=True)
+        self.tags = []
+        self.inline = {}
+        self.current = None
+        self.feed(document.decode("utf-8"))
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        self.tags.append((tag, attrs))
+        if tag in ("script", "style"):
+            assert tag not in self.inline
+            self.current = tag
+            self.inline[tag] = ""
+
+    def handle_data(self, data):
+        if self.current:
+            self.inline[self.current] += data
+
+    def handle_endtag(self, tag):
+        if tag == self.current:
+            self.current = None
+
+
+@requires_projection
+def test_render_offline_document_escapes_payload_and_hashes_exact_inline_assets(tmp_path):
+    hostile = '</script><img src="https://evil.invalid/x" onerror="alert(1)"> & \u202e \u2028 \u2029'
+    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+        _event("local", reason=hostile, actor="مرحبا"),
+        _event("revision", kind="supersede", supersedes="local", minute=1),
+        _event("foreign", project="other", reason="FOREIGN_SENTINEL"),
+        _event("foreign-link", kind="supersede", supersedes="foreign", minute=2),
+    ])
+    projection = _read(snapshot)
+    before = _tree(tmp_path)
+    document = render_explorer_html(projection)
+    assert render_explorer_html(projection) == document
+    assert _tree(tmp_path) == before
+    assert b"FOREIGN_SENTINEL" not in document
+    assert str(snapshot).encode() not in document
+    text = document.decode("utf-8")
+    assert "&lt;/script&gt;&lt;img" in text
+    assert "مرحبا" in text and "\\u202e" in text and "\\u2028" in text and "\\u2029" in text
+    assert "\u202e" not in text and "\u2028" not in text and "\u2029" not in text
+    parser = _RenderedHTML(document)
+    assert set(parser.inline) == {"script", "style"}
+    csp = [attrs["content"] for tag, attrs in parser.tags
+           if tag == "meta" and attrs.get("http-equiv") == "Content-Security-Policy"][0]
+    for tag in ("script", "style"):
+        digest = base64.b64encode(hashlib.sha256(parser.inline[tag].encode()).digest()).decode()
+        assert f"{tag}-src 'sha256-{digest}'" in csp
+    assert "default-src 'none'" in csp and "connect-src 'none'" in csp
+    assert "unsafe-inline" not in csp and "unsafe-eval" not in csp
+    for tag, attrs in parser.tags:
+        assert tag not in {"img", "iframe", "object", "embed", "link", "form"}
+        assert not any(k.startswith("on") or k == "style" for k in attrs)
+        assert not any(k in attrs for k in ("src", "srcset", "action"))
+        if "href" in attrs:
+            assert attrs["href"].startswith("#")
+    assert "innerHTML" not in parser.inline["script"]
+    assert "textContent" in parser.inline["script"]
+    assert "eval(" not in parser.inline["script"]
+
+
+@requires_projection
+def test_render_graph_table_and_explicit_edge_use_identical_records(tmp_path):
+    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+        _event("a", minute=1),
+        _event("revision-a", kind="supersede", supersedes="a", minute=2),
+        _event("unresolved", kind="supersede", supersedes="outside-scope", minute=3),
+        _event("unrelated", kind="modify", entity="elsewhere", minute=4),
+    ])
+    projection = _read(snapshot, entities=("app.token",))
+    document = render_explorer_html(projection)
+    parser = _RenderedHTML(document)
+    rows = [attrs for tag, attrs in parser.tags if tag == "tr" and "data-record" in attrs]
+    nodes = [attrs for tag, attrs in parser.tags if tag == "g" and "data-record" in attrs]
+    seams = [attrs for tag, attrs in parser.tags if tag == "path" and "data-source" in attrs]
+    assert [a["data-record"] for a in rows] == [a["data-record"] for a in nodes] == ["0", "1", "2"]
+    assert len(seams) == 1 and seams[0]["data-source"] == "1" and seams[0]["data-target"] == "2"
+    assert all(a["data-category"] in {"negative", "revision", "other"} for a in rows)
+    assert {a["id"] for a in rows} == {
+        attrs["data-row"] for tag, attrs in parser.tags if tag == "a" and "data-row" in attrs
+    }
+    assert b"outside-scope" not in document and b"elsewhere" not in document
+    assert b"Unresolved reference" in document
+    assert b"Recorded supersession" in document
+    assert b"<noscript>" in document and b"<table>" in document
+
+
+@requires_projection
+def test_render_states_omissions_and_truncated_field_labels(tmp_path):
+    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+        _event("a", reason="x" * 6000),
+        _event("b", minute=1, reason="y" * 6000),
+    ])
+    assert b"Selected project has no recorded events" in render_explorer_html(_read(snapshot, "missing"))
+    assert b"no events matching the entity filter" in render_explorer_html(
+        _read(snapshot, entities=("not-matching",))
+    )
+    document = render_explorer_html(_read(snapshot, limit=1))
+    assert b"1 shown / 2 matching" in document
+    assert b"1 omitted by row limit" in document
+    assert b"Truncated fields: reasoning" in document
+    assert b"Recorded evidence markers: 1 shown, 1 omitted" in document
+
+
+@requires_projection
+def test_renderer_refuses_inconsistent_or_extra_row_data_and_enforces_cap(tmp_path, monkeypatch):
+    from selvedge import explorer_render
+
+    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+        _event("a", minute=1),
+        _event("b", kind="supersede", supersedes="a", minute=2),
+    ])
+    good = _read(snapshot)
+    for mutate in (
+        lambda p: p.update({"format": "unknown"}),
+        lambda p: p.update({"shown": 100}),
+        lambda p: p["events"][0].update({"raw_foreign_target": "FOREIGN"}),
+        lambda p: p["links"][0].update({"to": "foreign"}),
+        lambda p: p["events"][0].update({"reasoning": "x" * 5000}),
+        lambda p: p["events"][0].update({"entity_path": "elsewhere", "change_type": "unknown"}),
+    ):
+        copy = deepcopy(good)
+        mutate(copy)
+        with pytest.raises(ExplorerRenderError) as caught:
+            render_explorer_html(copy)
+        assert "FOREIGN" not in str(caught.value)
+    monkeypatch.setattr(explorer_render, "MAX_HTML_BYTES", 100)
+    with pytest.raises(ExplorerRenderError):
+        render_explorer_html(good)

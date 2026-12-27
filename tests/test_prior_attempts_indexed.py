@@ -220,7 +220,7 @@ def _timestamp(minutes):
     return dt.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
-def _history(path, rng, n=48):
+def _history(path, rng, n=144):
     rows = []
     removal_ids = []
     for i in range(n):
@@ -243,13 +243,25 @@ def _assert_parity(storage, **kwargs):
     assert storage.get_prior_attempts(**kwargs) == _reference_prior_attempts(storage, **kwargs)
 
 
-def test_500_generated_dense_histories_preserve_full_rows(tmp_path):
+def test_500_generated_dense_histories_preserve_full_rows(tmp_path, monkeypatch):
     storage = SelvedgeStorage(tmp_path / "indexed.db")
     rng = random.Random(1729)
     rows = []
     for i in range(500):
         rows.extend(_history(f"sample_{i}", rng))
     _insert(storage, rows)
+    # Exactly 48 removals and 96 attempts per path: 4608 exceeds the
+    # conservative threshold. Verify that all generated queries use indexing,
+    # rather than accidentally comparing two copies of the old walk.
+    calls = 0
+    bisect = storage_module.bisect_left
+
+    def counted(keys, value):
+        nonlocal calls
+        calls += 1
+        return bisect(keys, value)
+
+    monkeypatch.setattr(storage_module, "bisect_left", counted)
     for i in range(500):
         _assert_parity(
             storage,
@@ -258,6 +270,7 @@ def test_500_generated_dense_histories_preserve_full_rows(tmp_path):
             min_confidence=rng.choice(["proximity_high", "proximity_low"]),
             window_minutes=rng.choice([1, 10, 10080]),
         )
+    assert calls == 500 * 96
 
 
 @pytest.mark.parametrize("size", [100, 1000, 10000])
@@ -275,7 +288,7 @@ def test_dense_paths_keep_prefix_query_and_limit(tmp_path, size):
 
 def test_mixed_offset_and_precision_preserve_sql_order(tmp_path):
     storage = SelvedgeStorage(tmp_path / "offsets.db")
-    rows = _history("legacy", random.Random(8), 48)
+    rows = _history("legacy", random.Random(8), 144)
     rows[0] = ("first", "2026-01-01T00:00:00-08:00", "legacy", "reject", "first", "", "")
     rows[3] = ("second", "2026-01-01T00:01:00+02:00", "legacy", "reject", "second", "", "")
     rows[6] = ("third", "2026-01-01T00:02:00Z", "legacy", "revert", "third", "", "")
@@ -287,11 +300,11 @@ def test_malformed_unreached_tail_keeps_legacy_success(tmp_path):
     storage = SelvedgeStorage(tmp_path / "tail.db")
     rows = [
         (f"a{i}", _timestamp(i), "x", "add", "attempt", "", "")
-        for i in range(24)
+        for i in range(65)
     ]
     rows.extend(
         (f"r{i}", _timestamp(100 + i), "x", "remove", "removed", "", "")
-        for i in range(24)
+        for i in range(65)
     )
     rows.append(("bad", "zzz", "x", "reject", "unreached malformed tail", "", ""))
     _insert(storage, rows)
@@ -345,7 +358,7 @@ def test_dense_parse_count_is_subquadratic(tmp_path, monkeypatch):
 
 def test_legacy_naive_and_aware_timestamp_order(tmp_path):
     storage = SelvedgeStorage(tmp_path / "naive-aware.db")
-    rows = _history("legacy", random.Random(101), 48)
+    rows = _history("legacy", random.Random(101), 144)
     rows[0] = ("rm-naive", "2026-01-01T00:00:00", "legacy", "reject", "naive", "", "")
     rows[3] = (
         "rm-aware", "2026-01-01T00:01:00+02:00", "legacy", "reject", "aware", "", "",
@@ -358,7 +371,7 @@ def test_legacy_naive_and_aware_timestamp_order(tmp_path):
 
 def test_duplicate_null_legacy_removal_ids_preserve_fallback(tmp_path):
     storage = SelvedgeStorage(tmp_path / "null-ids.db")
-    rows = _history("legacy", random.Random(202), 48)
+    rows = _history("legacy", random.Random(202), 144)
     # SQLite's rowid table permits multiple NULL values in a TEXT PRIMARY KEY.
     # The original idless lookup's absent dict value can match a NULL id.
     rows[0] = (None, _timestamp(10000), "legacy", "reject", "null one", "", None)
@@ -367,3 +380,30 @@ def test_duplicate_null_legacy_removal_ids_preserve_fallback(tmp_path):
     with storage._session() as conn:
         assert conn.execute("SELECT COUNT(*) FROM events WHERE id IS NULL").fetchone()[0] == 2
     _assert_parity(storage, entity_path="legacy", min_confidence="proximity_low", limit=1000)
+
+@pytest.mark.parametrize(("removals", "attempts", "expected_bisect_calls"), [
+    (63, 65, 0),
+    (64, 64, 64),
+])
+def test_dense_index_boundary(tmp_path, monkeypatch, removals, attempts, expected_bisect_calls):
+    storage = SelvedgeStorage(tmp_path / "cutoff.db")
+    rows = [
+        (f"a{i}", _timestamp(i), "cutoff", "add", "attempt", "", "")
+        for i in range(attempts)
+    ]
+    rows.extend(
+        (f"r{i}", _timestamp(100 + i), "cutoff", "reject", "rejected", "", "")
+        for i in range(removals)
+    )
+    _insert(storage, rows)
+    called = 0
+    bisect = storage_module.bisect_left
+
+    def counted(keys, value):
+        nonlocal called
+        called += 1
+        return bisect(keys, value)
+
+    monkeypatch.setattr(storage_module, "bisect_left", counted)
+    _assert_parity(storage, entity_path="cutoff", min_confidence="proximity_low", limit=1000)
+    assert called == expected_bisect_calls

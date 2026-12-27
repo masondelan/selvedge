@@ -1897,7 +1897,10 @@ class SelvedgeStorage:
             # timestamps may not be chronological. Never sort those rows:
             # the original walk deliberately selects in SQL order.
             removal_times: list[datetime] | None = None
-            dense = len(removals) * (len(events) - len(removals)) >= 256
+            # Conservative cutoff: the work estimate cannot reach 4096
+            # on paths with <=127 rows, keeping ordinary histories on the
+            # legacy scan while indexing genuinely dense timelines.
+            dense = len(removals) * max(1, len(events) - len(removals)) >= 4096
             if dense:
                 try:
                     parsed = [_parse_iso(rm["timestamp"]) for rm in removals]

@@ -8,6 +8,28 @@ Selvedge uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.22]
+
+### Changed
+- Index prior-attempt candidate matching within the existing read snapshot
+  to reduce repeated scans of dense histories while preserving existing
+  storage, CLI and MCP behavior. Matched synthetic hosted benchmark (30 warm
+  samples) measured p95 of 55.899 → 16.804 ms at 1,000 events and 4,029.351 →
+  106.794 ms at 10,000 events. These are workload-specific measurements, not
+  production latency, model-token or billing claims.
+- Add the real wheel/sdist release preflight to the ordinary Python 3.12
+  test matrix. Document the optional Decision Lab exercise and refresh the
+  decision-memory comparison.
+
+### Fixed
+- Distinguish missing and ambiguous explicit supersession targets in Agent
+  Trace import diagnostics while retaining atomic rejection of invalid trails.
+- Filter a narrowly identified SDK 1.x malformed-request validation warning
+  without changing protocol errors or valid reads. This does not suppress all
+  logs or establish a blanket privacy guarantee.
+
+No new runtime dependencies, database migrations or MCP tools.
+
 ## [0.3.21]
 
 ### Fixed

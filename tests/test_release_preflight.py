@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -127,3 +128,24 @@ def test_duplicate_metadata(release):
 def test_workflow_checks_before_upload():
     workflow = (ROOT / ".github/workflows/publish.yml").read_text()
     assert workflow.index("python -m build") < workflow.index("python scripts/check_release.py") < workflow.index("uses: pypa/gh-action-pypi-publish")
+
+
+@pytest.mark.skipif(
+    sys.version_info[:2] != (3, 12) or bool(os.environ.get("LD_PRELOAD")),
+    reason="Build real release artifacts once in the ordinary Python 3.12 lane",
+)
+def test_real_release_artifacts(tmp_path):
+    # Use the installed dev build backend; building never uploads artifacts.
+    # The default build produces a wheel from the sdist, not a synthetic archive.
+    dist = tmp_path / "dist"
+    build_result = subprocess.run(
+        [sys.executable, "-m", "build", "--no-isolation", "--outdir", str(dist)],
+        cwd=ROOT, capture_output=True, text=True, timeout=180,
+    )
+    assert build_result.returncode == 0, build_result.stdout + build_result.stderr
+    result = subprocess.run(
+        [sys.executable, "scripts/check_release.py", TAG, "--dist", str(dist)],
+        cwd=ROOT, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"Release preflight passed: {TAG}" in result.stdout

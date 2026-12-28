@@ -30,7 +30,7 @@ The self-test scores the untouched source, a reference, five single-behavior mut
 
 ## Optional: released Selvedge, same facts
 
-Use a released Selvedge **0.3.19**, **0.3.20** or **0.3.21** installation, not a private preview. Record the exact version used when comparing runs. The parent run directory must be new. The prepare step seeds three records, including a supersession explicitly linked to the earlier rejection, and verifies the returned history against the plain-file facts. It writes only the supplied run directory and does not run global setup.
+Use a released Selvedge **0.3.19**, **0.3.20**, **0.3.21** or **0.3.22** installation, not a private preview. Record the exact version used when comparing runs. The run directory must be new. If the executable is missing or its version is unsupported, preparation stops before creating the run directory; correct the installation and retry the same path. If a later preparation step fails and leaves a partial run, use a new path. The prepare step seeds three records, including a supersession explicitly linked to the earlier rejection, and verifies the returned history against the plain-file facts. It writes the supplied run directory, uses a disposable directory to check the executable version, and does not run global setup.
 
 ```sh
 python3 -B tools/prepare.py selvedge "$LAB_RUN/selvedge"

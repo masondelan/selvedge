@@ -96,6 +96,16 @@ also filters a narrowly identified malformed-request validation warning; this
 does not suppress all logs or establish a blanket privacy guarantee.
 No new runtime dependencies, database migrations or MCP tools.
 
+**Independent automated smoke test (December 28, 2026, 18:51 UTC).**
+[AddonAudit's report](https://addonaudit.com/addon/io-github-masondelan-selvedge/)
+records all eight checks passing for the published PyPI package `selvedge==0.3.22`.
+In its network-disabled sandbox, without credentials, the MCP handshake completed
+in 1,124 ms, eight tools were listed, and three separate no-argument read-only
+tool calls (`history`, `prior_attempts`, `stale_decisions`) answered without errors.
+See the [raw audit results](https://addonaudit.com/audits/io-github-masondelan-selvedge.json).
+This is a dated automated smoke test, not a security certification, a guarantee
+of correct decision recall on seeded data, or evidence of agent edits.
+
 ---
 
 ## What's new in v0.3.21

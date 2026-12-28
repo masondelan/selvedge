@@ -149,16 +149,11 @@ def get_storage() -> SelvedgeStorage:
 
 
 class LogChangeResult(TypedDict):
-    """Result of a log_change call. All fields are always present.
-
-    On success: ``status`` == "logged", ``id`` and ``timestamp`` populated,
-    ``error`` empty, ``warnings`` may be a non-empty list if the reasoning
-    quality validator flagged the input. ``supersedes`` carries the id of
-    the event this change superseded (auto-resolved when the caller didn't
-    pass one on a ``change_type="supersede"`` call), or ``""``.
-
-    On validation failure: ``status`` == "error", ``error`` populated,
-    ``id`` and ``timestamp`` empty, ``warnings`` empty, ``supersedes`` empty.
+    """All fields always present. Success: status="logged", id and timestamp set,
+    error empty; warnings may report reasoning quality; supersedes is the
+    target id (auto-resolved for supersede when omitted) or "". Validation
+    failure: status="error", error set; id, timestamp, warnings and supersedes
+    empty.
     """
 
     id: str
@@ -220,11 +215,9 @@ def log_change(
         str,
         Field(
             description=(
-                "Dot/slash-notation path to the entity. Required and non-empty. "
-                "Examples: 'users.email' (DB column), 'users' (DB table), "
-                "'src/auth.py::login' (function in file), 'src/auth.py' (file), "
-                "'api/v1/users' (API route), 'deps/stripe' (dependency), "
-                "'env/STRIPE_SECRET_KEY' (env variable)."
+                "Required nonempty dot/slash entity path: 'users.email' (column), 'users' "
+                "(table), 'src/auth.py::login' (function), 'src/auth.py' (file), 'api/v1/users' "
+                "(route), 'deps/stripe' (dependency), 'env/STRIPE_SECRET_KEY' (env)."
             ),
         ),
     ],
@@ -232,12 +225,10 @@ def log_change(
         str,
         Field(
             description=(
-                "What kind of change. One of: add, remove, modify, rename, retype, "
-                "create, delete, index_add, index_remove, migrate, revert "
-                "(tried and rolled back), reject (considered and decided "
-                "against, without writing the change), supersede (re-open a "
-                "reverted decision). Invalid values are rejected — pick the "
-                "closest match."
+                "One of add, remove, modify, rename, retype, create, delete, index_add, "
+                "index_remove, migrate, revert (written then rolled back), reject (considered, "
+                "decided against, not written), supersede (reopen a verdict). "
+                "Invalid values rejected; pick closest valid type."
             ),
         ),
     ],
@@ -246,9 +237,8 @@ def log_change(
         Field(
             default="",
             description=(
-                "The actual change — SQL migration text, code diff, or a "
-                "human-readable description of what changed. Optional but "
-                "strongly recommended for non-trivial changes."
+                "Actual SQL migration, code diff or human-readable change. Optional; strongly "
+                "recommended for non-trivial changes."
             ),
         ),
     ] = "",
@@ -257,9 +247,8 @@ def log_change(
         Field(
             default="other",
             description=(
-                "Category of entity. One of: column, table, file, function, class, "
-                "endpoint, dependency, env_var, index, schema, config, other. "
-                "Unknown values are coerced to 'other'."
+                "column, table, file, function, class, endpoint, dependency, env_var, index, "
+                "schema, config, other. Unknown coerced to 'other'."
             ),
         ),
     ] = "other",
@@ -268,12 +257,9 @@ def log_change(
         Field(
             default="",
             description=(
-                "Why the change was made. Include the user's original request, "
-                "the problem being solved, or any context that won't be obvious "
-                "from the diff alone. Good example: 'User asked to add 2FA — "
-                "needs phone number to send SMS verification codes.' Avoid "
-                "generic placeholders like 'user request' or 'done' — these "
-                "are flagged by the quality validator and returned in `warnings`."
+                "Why: user's request, problem, or context not obvious from diff. E.g. '2FA "
+                "requested; need phone for SMS verification.' Generic 'user request'/'done' "
+                "flagged in warnings."
             ),
         ),
     ] = "",
@@ -282,8 +268,7 @@ def log_change(
         Field(
             default="",
             description=(
-                "Name/ID of the AI agent making the change "
-                "(e.g. 'claude-code', 'cursor', 'copilot', 'human')."
+                "Agent name/ID (e.g. claude-code, cursor, copilot, human)."
             ),
         ),
     ] = "",
@@ -291,7 +276,7 @@ def log_change(
         str,
         Field(
             default="",
-            description="The agent session or conversation ID, if available.",
+            description="Agent session/conversation ID if available.",
         ),
     ] = "",
     git_commit: Annotated[
@@ -299,8 +284,8 @@ def log_change(
         Field(
             default="",
             description=(
-                "The git commit hash this change will land in. Can be backfilled "
-                "later via `selvedge backfill-commit` or the post-commit hook."
+                "Git hash this change lands in; backfill via selvedge backfill-commit or "
+                "post-commit hook."
             ),
         ),
     ] = "",
@@ -308,7 +293,7 @@ def log_change(
         str,
         Field(
             default="",
-            description="Repository or project name. Useful when one DB tracks multiple projects.",
+            description="Repo/project name for multi-project DBs.",
         ),
     ] = "",
     changeset_id: Annotated[
@@ -316,10 +301,8 @@ def log_change(
         Field(
             default="",
             description=(
-                "Optional grouping ID for related changes that belong to the same "
-                "feature or task. Use a short slug like 'add-stripe-billing'. All "
-                "events sharing a changeset_id can be queried together via the "
-                "`changeset` tool."
+                "Short grouping slug for feature/task (e.g. add-stripe-billing); query all events "
+                "with changeset."
             ),
         ),
     ] = "",
@@ -328,11 +311,9 @@ def log_change(
         Field(
             default="",
             description=(
-                "Optional revisit date for an architectural decision (table, "
-                "schema, dependency, config). An ISO date OR a relative offset "
-                "from this event's timestamp (e.g. '90d', '6mo'). "
-                "`stale_decisions` surfaces it once it passes, if the entity is "
-                "still in active use. Leave empty otherwise."
+                "Architectural decision (table, schema, dependency, config) review: ISO date or "
+                "offset from event timestamp ('90d','6mo'); stale_decisions surfaces when past due AND in active use. Empty "
+                "otherwise."
             ),
         ),
     ] = "",
@@ -341,17 +322,12 @@ def log_change(
         Field(
             default="",
             description=(
-                "Optional machine-checkable expiry condition for this "
-                "decision. Closed grammar, validated at write time: "
-                "'library:NAME>=VERSION' (revisit when the named dependency "
-                "reaches a version, e.g. 'library:django>=5.0'), "
-                "'entity:PATH:changes' (revisit when that entity next "
-                "changes, e.g. 'entity:users.email:changes'), 'date:ISO' "
-                "(revisit on a date, e.g. 'date:2027-01-01'), or "
-                "'manual:LABEL' (opaque label for human review; never "
-                "auto-fires). `stale_decisions` evaluates these from local "
-                "state — no network, no LLM — and flags 'expired' with the "
-                "pattern that fired. Values outside the grammar are rejected."
+                "Validated closed grammar: 'library:NAME>=VERSION' (dependency version, e.g. "
+                "'library:django>=5.0'), 'entity:PATH:changes' (next change, e.g. "
+                "'entity:users.email:changes'), 'date:ISO' (e.g. 'date:2027-01-01'), "
+                "'manual:LABEL' (human review only, never auto-fires). stale_decisions flags "
+                "expired with fired pattern from local state; no network/LLM. Other values "
+                "rejected."
             ),
         ),
     ] = "",
@@ -360,8 +336,7 @@ def log_change(
         Field(
             default="",
             description=(
-                "Optional: the testable principle behind the decision, kept "
-                "queryable (e.g. 'card data in our own DB = PCI scope')."
+                "Optional testable principle, queryable (e.g. card data in our DB = PCI scope)."
             ),
         ),
     ] = "",
@@ -370,9 +345,8 @@ def log_change(
         Field(
             default="",
             description=(
-                "Optional: what would invalidate this decision (e.g. 'payment "
-                "provider changed'). stale_decisions matches it against later "
-                "events and flags 'review suggested' — surfacing only."
+                "Optional invalidation condition (e.g. payment provider changed); later keyword "
+                "match => review suggested only."
             ),
         ),
     ] = "",
@@ -381,12 +355,9 @@ def log_change(
         Field(
             default="",
             description=(
-                "Id of the prior event this change overrides; only valid with "
-                "change_type='supersede'. Empty auto-links the entity's most "
-                "recent removal event (remove/delete/index_remove/revert/"
-                "reject) — so after a standalone rejection it re-opens the "
-                "rejection. Append-only — the old verdict is never edited, "
-                "just derived as superseded."
+                "Prior event ID; only with change_type='supersede'. Empty auto-links entity's "
+                "latest remove/delete/index_remove/revert/reject (including standalone "
+                "rejection). Append-only: never edit old verdict, derive superseded."
             ),
         ),
     ] = "",
@@ -395,74 +366,37 @@ def log_change(
         Field(
             default="",
             description=(
-                "The entity's previous path, when this change is a rename. Set it "
-                "together with change_type='rename' and put the NEW path in "
-                "entity_path. Selvedge records the dual-event rename pattern: a "
-                "'rename' event on the old path and a 'create' event on the new "
-                "path whose metadata.renamed_from points back to the old one, so "
-                "blame/diff/prior_attempts on the new path still see the history. "
-                "Leave empty for any non-rename change."
+                "Previous path, only with change_type='rename'; entity_path=NEW. Old-path rename "
+                "+ new-path create (metadata.renamed_from points to OLD for history lookup). "
+                "Empty otherwise."
             ),
         ),
     ] = "",
 ) -> LogChangeResult:
-    """Record a change to a codebase entity.
+    """Record a change to an entity in local SQLite immediately after meaningful work.
+    Returns id/timestamp; weak reasoning (empty, short, generic) or unusual
+    entity path/type yields warnings but still stores the event.
 
-    Call this immediately after making any meaningful change. The event is
-    written to the local SQLite store and returned with its assigned id and
-    timestamp. If the reasoning fails the quality validator (empty, too
-    short, or a generic placeholder), or the entity_path doesn't match the
-    usual shape for its entity_type, the result includes a `warnings`
-    array — the event is still stored.
+    Rename: entity_path=NEW, rename_from=OLD, change_type="rename". Writes
+    old-path rename + new-path create with metadata.renamed_from; use that link
+    to query OLD via blame/diff/prior_attempts. E.g. src/auth.py::login moves to
+    src/auth/session.py::login (entity_type="function").
 
-    Renames: pass the new path in `entity_path`, set `change_type="rename"`,
-    and pass the old path in `rename_from`. Selvedge then writes two events —
-    a `rename` on the old path and a `create` on the new path with
-    `metadata.renamed_from` set — so the entity's history follows it. Example:
+    Use change_type="reject" to record a verdict on an approach considered
+    but not implemented; prior_attempts finds an exact row.
+    Explain rejected AND chosen approaches and invalidation condition. E.g.
+    users.card_pan: rejected raw PANs (PCI scope), chose provider tokens;
+    stale_when="payment provider changed",
+    expires_when="entity:deps/stripe:changes". Use change_type="revert" when
+    the change was written then rolled back (clearer than remove).
 
-        log_change(
-            entity_path="src/auth/session.py::login",   # new path
-            change_type="rename",
-            rename_from="src/auth.py::login",            # old path
-            entity_type="function",
-            reasoning="Split auth.py into an auth/ package; login moved.",
-        )
+    When the constraint no longer holds, use change_type="supersede" with
+    the reason before re-applying. Never delete/edit history; links old verdict and shows
+    tried → reverted → reopened. Omitted supersedes auto-links latest removal.
 
-    Rejections: when you consider an approach and decide against it WITHOUT
-    writing the change, record the verdict with `change_type="reject"` — the
-    abandoned path is a first-class event, and the next agent's
-    `prior_attempts` query finds it as a high-confidence ("exact") row
-    instead of re-deriving the dead end. Name what was rejected AND what was
-    chosen instead, and record the condition that would invalidate the
-    verdict. Example:
-
-        log_change(
-            entity_path="users.card_pan",
-            change_type="reject",
-            entity_type="column",
-            reasoning="Rejected storing raw card PANs on the user row — "
-                      "went with provider tokens instead; PANs in our own "
-                      "DB put us in PCI scope.",
-            stale_when="payment provider changed",
-            expires_when="entity:deps/stripe:changes",
-        )
-
-    Use `change_type="revert"` for the sibling case — the change WAS written
-    and then rolled back (clearer than a plain remove).
-
-    Superseding a reverted decision: when a reverted change becomes correct
-    again (the constraint that killed it no longer holds), do NOT delete or
-    edit history — log with `change_type="supersede"` and the reason. The
-    new event links the prior revert (auto-resolved when `supersedes` is
-    empty) and every read surface then reports the trail
-    tried → reverted → re-opened. Never re-apply a reverted change without
-    superseding it first.
-
-    On validation failure (invalid change_type, missing entity_path,
-    `rename_from` set without change_type='rename', `supersedes` set without
-    change_type='supersede', a supersede with nothing to re-open, or an
-    `expires_when` outside the closed grammar) the result is
-    `{"status": "error", "error": "..."}` with no event written.
+    Validation errors return status="error" + error; no event written:
+    invalid change_type, empty path, rename_from without rename, supersedes
+    without supersede, nothing to reopen, invalid expires_when grammar (see fields).
     """
     storage = get_storage()
     storage.record_tool_call("log_change", entity_path=entity_path, agent=agent)
@@ -775,10 +709,8 @@ def prior_attempts(
         Field(
             default="",
             description=(
-                "The entity you're about to change. Exact path with prefix "
-                "matching — 'users' also covers 'users.email'. Examples: "
-                "'src/auth.py::login', 'users.email', 'env/STRIPE_SECRET_KEY'. "
-                "Provide this OR `description`."
+                "Exact entity or dotted prefix ('users' covers 'users.email'; e.g. 'src/auth.py::login', "
+                "'env/STRIPE_SECRET_KEY'). Provide this OR description (fuzzy can stand alone)."
             ),
         ),
     ] = "",
@@ -787,10 +719,8 @@ def prior_attempts(
         Field(
             default="",
             description=(
-                "Free-text description of what you're about to do, when you don't "
-                "have an exact entity_path. Matched as a substring against prior "
-                "reasoning, diffs, and entity paths. Provide this OR `entity_path` "
-                "(entity_path takes precedence if both are given)."
+                "Free-text planned change if no exact path; substring matches reasoning, diffs, "
+                "paths. entity_path wins if both provided."
             ),
         ),
     ] = "",
@@ -799,12 +729,9 @@ def prior_attempts(
         Field(
             default="",
             description=(
-                "Optional semantic query: also return attempts on entities "
-                "whose prior reasoning is similar to this text — catches "
-                "renames (payment_token vs card_token). Rows are labeled "
-                "match_type='fuzzy' with a similarity score; without the "
-                "selvedge[semantic] extra it falls back to substring matching "
-                "and says so in a leading note row."
+                "Optional semantic similarity to prior reasoning across entities (e.g. "
+                "payment_token vs card_token). match_type='fuzzy' + similarity; without "
+                "selvedge[semantic], substring fallback with leading note row."
             ),
         ),
     ] = "",
@@ -813,12 +740,9 @@ def prior_attempts(
         Field(
             default="proximity_high",
             description=(
-                "Confidence floor. 'proximity_high' (default) returns the "
-                "high-signal rows: attempts closed by an explicit revert/"
-                "reject (confidence 'exact' — always clears this floor, "
-                "including standalone verdicts) plus attempts reverted "
-                "within the window. Pass 'proximity_low' to also see the "
-                "noisy tail (still-active changes and far-apart reverts)."
+                "Default proximity_high includes explicit revert/reject (exact, including "
+                "standalone) and implicit removals within window. proximity_low adds active and "
+                "far-apart revert rows."
             ),
         ),
     ] = "proximity_high",
@@ -829,43 +753,39 @@ def prior_attempts(
             ge=1,
             le=_MAX_WINDOW_MINUTES,
             description=(
-                "Proximity window in minutes for the add->remove revert "
-                "heuristic — the tiebreaker for IMPLICIT removal types only. "
-                "An attempt removed within this many minutes is "
-                "'proximity_high'; beyond it, 'proximity_low'. Attempts "
-                "closed by an explicit revert/reject are 'exact' regardless "
-                "of the window. Default 10080 (7 days)."
+                "Implicit add→remove tiebreaker minutes (default 10080/7d): <=window "
+                "proximity_high, beyond proximity_low. Explicit revert/reject exact regardless of "
+                "window."
             ),
         ),
     ] = 10080,
     limit: Annotated[
         int,
-        Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum number of results."),
+        Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum results."),
     ] = 20,
     output_format: Annotated[
-        str, Field(default="rows", description="rows (default) or report-v1 for versioned query integrity, warnings and event-only attempts.")
+        str, Field(default="rows", description=(
+                                                   "rows (default) or report-v1 (versioned integrity, warnings, event-only "
+                                                   "attempts)."
+                                               ))
     ] = "rows",
 ) -> list[dict] | dict:
     """Recall prior attempts BEFORE editing an entity.
+    Rows include source IDs/reasoning, outcome reverted/rejected (standalone
+    reject)/reopened (linked supersede)/active; standalone revert keeps its ID.
+    Explicit verdicts: exact confidence (recorded provenance, not correctness);
+    implicit removals: proximity window. outcome_reasoning explains verdict;
+    superseded_by and supersede_reasoning link revision; current_status is entity
+    state. match_type=exact/substring/fuzzy (+ fuzzy similarity).
 
-    Returns event rows with source IDs/reasoning and an outcome trail:
-    reverted, rejected (standalone reject), reopened (linked supersede), or
-    active. A standalone revert retains its own record. Explicit verdicts
-    have exact confidence; implicit removals use the proximity window.
-    Exact describes recorded provenance, not correctness. outcome_reasoning
-    explains the verdict; superseded_by and supersede_reasoning link its
-    revision; current_status describes the entity. match_type is exact,
-    substring or fuzzy, with similarity for fuzzy matches.
-
-    Default rows preserve legacy keys and do not check chain integrity.
-    Clean no-match is []. Explicit fuzzy fallback can include a note row.
-
-    output_format="report-v1" returns format="selvedge.prior-attempts/1",
-    event-only attempts, query_status (matched/no_match), warnings and
-    integrity (intact/failed/unknown, scope=local_chain_snapshot, reason).
-    The bounded check uses the recall snapshot; it does not prove advice,
-    identity, authenticity or completeness. No-match is not approval. CLI
-    --json-report returns the same report. Local, deterministic, no LLM call.
+    Default rows preserve legacy keys, no integrity check; clean no-match=[].
+    Fuzzy fallback can add a note row. report-v1 returns
+    format="selvedge.prior-attempts/1", event-only attempts, query_status
+    (matched/no_match), warnings, integrity (intact/failed/unknown,
+    scope=local_chain_snapshot, reason). Bounded check on recall snapshot;
+    not proof of advice, identity, authenticity or completeness. No-match
+    is not approval. CLI --json-report gives same report; local, deterministic,
+    no LLM call.
     """
     storage = get_storage()
     storage.record_tool_call("prior_attempts", entity_path=entity_path)
@@ -909,51 +829,42 @@ def stale_decisions(
         Field(
             default="",
             description=(
-                "Optional filter to a single entity or path prefix — 'users' also "
-                "covers 'users.email'. Empty = every entity."
+                "Entity/dotted-prefix filter ('users' covers 'users.email'); empty = all."
             ),
         ),
     ] = "",
     project: Annotated[
         str,
-        Field(default="", description="Optional filter to a specific project/repository."),
+        Field(default="", description="Optional project/repo filter."),
     ] = "",
     agent: Annotated[
         str,
-        Field(default="", description="Optional filter to the agent that logged the decision."),
+        Field(default="", description="Optional logging-agent filter."),
     ] = "",
     limit: Annotated[
         int,
-        Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum number of results."),
+        Field(default=20, ge=1, le=_MAX_LIMIT, description="Maximum results."),
     ] = 20,
 ) -> list[dict]:
-    """Decisions due for a revisit — expired, past their date, or with a triggered stale condition.
+    """Decisions due for review, not automatic reversal. Three deterministic rules:
 
-    Three deterministic rules. Expiry-based (`flag="expired"`): events whose
-    `expires_when` condition fired, evaluated from local state only —
-    `date:` against now, `entity:PATH:changes` against the event log,
-    `library:NAME>=VERSION` against installed dist metadata; the pattern
-    kind that fired is in `expired_pattern`. A `library:` condition whose
-    dependency isn't locally observable surfaces as `flag="manual_review"`
-    instead of a guess; `manual:LABEL` never auto-fires. Date-based
-    (`flag="revisit_due"`): events whose `revisit_after` has passed AND the
-    entity is still live (queried via `blame`/`diff`/`prior_attempts` after
-    the decision, or its changeset saw later activity) — pure age alone
-    never surfaces. Condition-based (`flag="review_suggested"`): events
-    whose `stale_when` text shares keywords with a LATER change event — the
-    named invalidation evidence may have happened. Surfacing only: nothing
-    is un-retired automatically; follow up with a `supersede` if the
-    condition really was triggered. A later `supersede` that re-opens the
-    candidate (explicit `supersedes` id, or the same id-less auto-link
-    `prior_attempts` uses) drops it from this list; a same-path sibling
-    the supersede did not target still surfaces.
+    - expired: expires_when fired; date: vs now, entity:PATH:changes vs
+      log, library:NAME>=VERSION vs installed distribution metadata.
+      expired_pattern names the kind. Unobservable library => manual_review;
+      manual:LABEL never auto-fires.
+    - revisit_due: revisit_after passed AND active use (blame/diff/
+      prior_attempts query after decision or later changeset activity);
+      age alone is insufficient.
+    - review_suggested: stale_when keywords match a LATER change event,
+      indicating possible invalidation. If confirmed, use supersede.
 
-    Each result is the change event plus `flag`, `revisit_due`,
-    `days_overdue`, `active_use_signals`, `matched_terms`,
-    `matched_event_id`, `expires_status`, `expired_pattern`,
-    `expires_detail`, and a one-line `stale_reason`. Date-due rows first,
-    most-overdue leading; filter by `entity_path`, `project`, or `agent`.
-    Templated and deterministic; no LLM call, no network.
+    Later supersede (explicit target id or same id-less auto-link as
+    prior_attempts) removes only that candidate; same-path siblings still
+    surface. Each row is event + flag, revisit_due, days_overdue,
+    active_use_signals, matched_terms, matched_event_id, expires_status,
+    expired_pattern, expires_detail, one-line stale_reason.
+    Date-due first, most overdue leading; filter by entity_path/project/agent.
+    Local, templated; no LLM or network.
     """
     storage = get_storage()
     storage.record_tool_call("stale_decisions", entity_path=entity_path)

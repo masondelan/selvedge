@@ -222,19 +222,36 @@ def ensure_gitignore_entry(project_root: Path) -> bool:
 
 
 def list_backups(backups_dir: Path) -> list[Path]:
-    """All backup snapshots in the dir, oldest first."""
-    if not backups_dir.is_dir():
+    """Observed backup snapshots in the dir, oldest first."""
+    # Path.glob can silently suppress directory-enumeration OSErrors (in
+    # particular permission denial). Only an absent/non-directory location
+    # is an empty listing; inaccessible directories must remain errors.
+    try:
+        candidates = list(backups_dir.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
         return []
-    return sorted(
-        backups_dir.glob("selvedge-*.db"),
-        key=lambda p: p.stat().st_mtime,
-    )
+    observed: list[tuple[Path, float]] = []
+    for path in candidates:
+        if not path.match("selvedge-*.db"):
+            continue
+        try:
+            observed.append((path, path.stat().st_mtime))
+        except FileNotFoundError:
+            # Rotation may prune a path between globbing and statting it.
+            continue
+    return [path for path, _ in sorted(observed, key=lambda item: item[1])]
 
 
 def last_backup_time(backups_dir: Path) -> datetime | None:
-    """When the most recent backup was taken (UTC), or None if no backups exist."""
-    snaps = list_backups(backups_dir)
-    if not snaps:
-        return None
-    newest = snaps[-1]
-    return datetime.fromtimestamp(newest.stat().st_mtime, tz=timezone.utc)
+    """UTC timestamp of the newest observed backup, or None if none survives."""
+    # Recheck the chosen path instead of reporting a cached timestamp for a
+    # backup that has already disappeared. If every candidate vanishes (or
+    # the scan sees an empty directory), allow one bounded rescan to observe
+    # a replacement published during rotation.
+    for _ in range(2):
+        for path in reversed(list_backups(backups_dir)):
+            try:
+                return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
+            except FileNotFoundError:
+                continue
+    return None

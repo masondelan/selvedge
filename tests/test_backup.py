@@ -284,3 +284,186 @@ def test_backup_failed_publication_cleans_owned_stage(db_path, monkeypatch):
         backup_mod.create_backup(db_path, output=target)
     assert not target.exists()
     assert not list(target.parent.glob("*.part"))
+
+
+def _rotate_while_reader_stats(db_path, monkeypatch, old, nth, read):
+    """Pause only the reader at a real stat, then let a real backup rotate."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, get_ident
+
+    reader_id = get_ident()
+    reached = Event()
+    calls = 0
+    real_stat = Path.stat
+
+    def writer():
+        assert reached.wait(5), "reader never reached stat barrier"
+        return backup_mod.create_backup(
+            db_path, keep_last=1,
+            now=datetime(2026, 5, 12, 12, 0, 0, tzinfo=timezone.utc),
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(writer)
+
+        def stat_at_barrier(path, *args, **kwargs):
+            nonlocal calls
+            if get_ident() == reader_id and path == old:
+                calls += 1
+                if calls == nth:
+                    reached.set()
+                    assert old in future.result(timeout=5).pruned
+            return real_stat(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "stat", stat_at_barrier)
+            result = read()
+        rotation = future.result(timeout=5)
+    assert calls >= nth and not old.exists()
+    assert rotation.output_path.exists()
+    return result, rotation.output_path
+
+
+def _stale_backup(db_path):
+    import os
+
+    SelvedgeStorage(db_path).log_event(ChangeEvent(entity_path="src/a.py", change_type="add"))
+    snap = backup_mod.create_backup(
+        db_path, now=datetime(2026, 5, 11, 12, 0, 0, tzinfo=timezone.utc),
+    ).output_path
+    old = time.time() - 30 * 86400
+    os.utime(snap, (old, old))
+    return snap
+
+
+def test_list_backups_omits_snapshot_pruned_between_glob_and_stat(db_path, monkeypatch):
+    old = _stale_backup(db_path)
+    result, new = _rotate_while_reader_stats(db_path, monkeypatch, old, 1,
+        lambda: backup_mod.list_backups(old.parent))
+    assert old not in result
+    assert all(p.exists() for p in result)
+    assert backup_mod.list_backups(old.parent) == [new]
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_doctor_json_survives_rotation_and_reports_replacement(db_path, monkeypatch, nth):
+    old = _stale_backup(db_path)
+    with sqlite3.connect(db_path) as conn:
+        before = conn.execute("SELECT * FROM events ORDER BY id").fetchall()
+    result, new = _rotate_while_reader_stats(db_path, monkeypatch, old, nth,
+        lambda: CliRunner().invoke(cli, ["doctor", "--json"]))
+    assert result.exit_code == 0, result.exception
+    row = next(r for r in json.loads(result.stdout)["checks"] if r["label"] == "Last backup")
+    expected = datetime.fromtimestamp(new.stat().st_mtime, tz=timezone.utc).isoformat(timespec="seconds")
+    assert row["status"] == "INFO" and expected in row["detail"]
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT * FROM events ORDER BY id").fetchall() == before
+    with sqlite3.connect(new) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_backup_listing_preserves_permission_errors(db_path, monkeypatch, nth):
+    old = _stale_backup(db_path)
+    real_stat = Path.stat
+    calls = 0
+
+    def fail_stat(path, *args, **kwargs):
+        nonlocal calls
+        if path == old:
+            calls += 1
+            if calls == nth:
+                raise PermissionError("synthetic stat denied")
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", fail_stat)
+    with pytest.raises(PermissionError, match="synthetic stat denied"):
+        backup_mod.last_backup_time(old.parent)
+
+
+def test_last_backup_time_does_not_claim_deleted_fresh_snapshot(db_path, monkeypatch):
+    old = _stale_backup(db_path)
+    fresh = backup_mod.create_backup(db_path).output_path
+    real_stat = Path.stat
+    calls = 0
+
+    def disappear(path, *args, **kwargs):
+        nonlocal calls
+        if path == fresh:
+            calls += 1
+            if calls == 2:
+                fresh.unlink()
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", disappear)
+    assert backup_mod.last_backup_time(old.parent) == datetime.fromtimestamp(
+        real_stat(old).st_mtime, tz=timezone.utc)
+
+
+def test_backup_listing_healthy_order_and_ignores_unrelated_paths(db_path):
+    old = _stale_backup(db_path)
+    fresh = backup_mod.create_backup(db_path).output_path
+    unrelated = old.parent / "not-a-snapshot.db"
+    unrelated.write_bytes(b"unrelated")
+    assert backup_mod.list_backups(old.parent) == [old, fresh]
+    assert backup_mod.last_backup_time(old.parent) == datetime.fromtimestamp(
+        fresh.stat().st_mtime, tz=timezone.utc)
+
+
+def test_last_backup_time_returns_none_when_no_snapshot_survives(db_path, monkeypatch):
+    snap = _stale_backup(db_path)
+    real_stat = Path.stat
+    calls = 0
+
+    def disappear(path, *args, **kwargs):
+        nonlocal calls
+        if path == snap:
+            calls += 1
+            if calls == 2:
+                snap.unlink()
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", disappear)
+    assert backup_mod.last_backup_time(snap.parent) is None
+    assert calls == 2
+
+
+@pytest.mark.parametrize("transition", [False, True])
+def test_backup_directory_permission_denial_is_not_reported_empty(db_path, monkeypatch, transition):
+    snap = _stale_backup(db_path)
+    real_stat = Path.stat
+    real_iterdir = Path.iterdir
+    calls = 0
+    blocked = not transition
+
+    def stat_then_disappear(path, *args, **kwargs):
+        nonlocal calls, blocked
+        if path == snap:
+            calls += 1
+            if transition and calls == 2:
+                snap.unlink()
+                blocked = True
+        return real_stat(path, *args, **kwargs)
+
+    def iterdir(path):
+        # Patch the public enumeration seam: Python 3.10 pathlib retains
+        # os.listdir in a class-level accessor when imported, so patching
+        # os.listdir later does not reliably simulate permission denial.
+        if blocked and path == snap.parent:
+            raise PermissionError("synthetic backup directory enumeration denied")
+        yield from real_iterdir(path)
+
+    monkeypatch.setattr(Path, "stat", stat_then_disappear)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    result = CliRunner().invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 1 and isinstance(result.exception, PermissionError), result.output
+    assert not result.stdout
+
+
+def test_backup_listing_accepts_absent_or_non_directory_path(tmp_path):
+    missing = tmp_path / "missing"
+    ordinary_file = tmp_path / "file"
+    ordinary_file.write_bytes(b"not a directory")
+    for path in (missing, ordinary_file):
+        assert backup_mod.list_backups(path) == []
+        assert backup_mod.last_backup_time(path) is None

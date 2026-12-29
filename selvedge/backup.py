@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,22 +117,28 @@ def create_backup(
     # a CI timeout, shutdown, disk full) would otherwise leave a truncated file
     # holding that name: unopenable, newest by mtime, and therefore evicting
     # real snapshots on the next rotation.
-    part = dest.with_name(dest.name + ".part")
-    conn = sqlite3.connect(str(db_path))
+    # The stage belongs exclusively to this invocation. A deterministic
+    # name lets one failed backup truncate or unlink another writer's stage.
+    # VACUUM INTO accepts an existing empty file; mkstemp reserves it and
+    # uses private permissions on POSIX.
+    fd, part_name = tempfile.mkstemp(prefix=".selvedge-backup-", suffix=".part", dir=dest.parent)
+    part = Path(part_name)
     try:
-        # VACUUM INTO is online — concurrent readers/writers are fine. It
-        # also rewrites the file from scratch, so the snapshot has no
-        # WAL/SHM sidecars to worry about.
-        conn.execute("VACUUM INTO ?", (str(part),))
-    except BaseException:
-        # BaseException, not Exception: a KeyboardInterrupt mid-vacuum must
-        # clean up too, since that is one of the ways this actually happens.
+        os.close(fd)
+        conn = sqlite3.connect(str(db_path))
+        try:
+            # VACUUM INTO is online — concurrent readers/writers are fine. It
+            # also rewrites the file from scratch, so the snapshot has no
+            # WAL/SHM sidecars to worry about.
+            conn.execute("VACUUM INTO ?", (str(part),))
+        finally:
+            conn.close()
+        os.replace(part, dest)
+    finally:
+        # Remove this invocation's staging files on vacuum *or* publication
+        # failure (including KeyboardInterrupt); never touch another stage.
         part.unlink(missing_ok=True)
         part.with_name(part.name + "-journal").unlink(missing_ok=True)
-        raise
-    finally:
-        conn.close()
-    os.replace(part, dest)
 
     pruned = _rotate(default_backups_dir(db_path), keep_last=keep_last)
 

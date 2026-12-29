@@ -662,14 +662,22 @@ def run_wizard(
 
     # --- Step 2: selvedge init in the project ---
     if init_project_dir:
-        if (project / ".selvedge").exists():
+        selvedge_dir = project / ".selvedge"
+        db_path = selvedge_dir / "selvedge.db"
+        # A config-only directory is not an initialized store. The resolver
+        # deliberately walks up only to an existing database file; reporting
+        # noop here can otherwise leave callers on the ancestor/global store.
+        if db_path.is_file():
             outcome.add(
-                StepResult(
-                    "Initialize project",
-                    "noop",
-                    detail=str(project / ".selvedge"),
-                )
+                StepResult("Initialize project", "noop", detail=str(db_path))
             )
+        elif selvedge_dir.is_symlink() or db_path.is_symlink():
+            # Do not turn a dangling or config-only symlink into a write to
+            # a different location as a side effect of setup.
+            outcome.add(StepResult(
+                "Initialize project", "error",
+                detail=f"Cannot initialize {db_path} through a symlink; configure the intended store explicitly",
+            ))
         elif not confirm(f"Run `selvedge init` in {project}?", True):
             # ``confirm`` returning False is the dry-run signal (set by
             # the CLI's ``--non-interactive`` without ``--yes``). Skip

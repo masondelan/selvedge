@@ -458,7 +458,8 @@ def doctor(as_json, agent):
         (FAIL if schema_migrations contains an unknown version — downgrade)
       • whether the post-commit hook is installed
       • whether the post-commit hook has been failing silently
-      • last tool_calls entry timestamp (proxy for "is the agent wired up?")
+      • last local tool activity marked successful; completion and wiring are unverified
+      • inspect the existing database without applying migrations
       • whether SELVEDGE_LOG_LEVEL is set to a recognized value
       • last backup freshness (INFO ≤7d, WARN >7d, FAIL when no backups
         exist AND the events table has ≥10k rows)
@@ -1145,7 +1146,7 @@ def ledger_cmd(entity: tuple[str, ...], limit: int, as_json: bool) -> None:
     help="Proximity window for the add→remove revert heuristic (e.g. 7d, 60m, or "
     "a plain integer of minutes).",
 )
-@click.option("--limit", "-n", default=20, show_default=True, help="Number of results")
+@click.option("--limit", "-n", default=20, type=click.IntRange(min=1), show_default=True, help="Number of results")
 @click.option("--json", "as_json", is_flag=True, help="Output raw JSON")
 @click.option("--json-report", is_flag=True, help="Versioned JSON report with query integrity and warnings, including no-match queries.")
 def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_json, json_report):
@@ -1192,21 +1193,28 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
     min_confidence = "proximity_low" if show_all else "proximity_high"
 
     storage = get_storage()
-    # Record on the same coverage counter as the MCP tool so `selvedge stats`
-    # reflects both surfaces. A prior_attempts lookup also counts as active-use
-    # of the entity for the stale-decisions weighting.
+    try:
+        if json_report:
+            report = prior_attempts_report(
+                storage, entity_path=entity, description=description, fuzzy=fuzzy,
+                min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
+            )
+            rows, notices = report["attempts"], report["warnings"]
+        else:
+            rows, notices = prior_attempts_payload(
+                storage, entity_path=entity, description=description, fuzzy=fuzzy,
+                min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
+            )
+    except Exception:
+        storage.record_tool_call(
+            "prior_attempts", entity_path=entity, agent="cli",
+            success=False, error_msg="lookup_failed",
+        )
+        raise
+    # Keep the same coverage counter as MCP, but acknowledge only a completed
+    # lookup (a valid empty result counts). Argument errors exit before opening
+    # the store; neither those nor lookup failures can satisfy the pre-edit hook.
     storage.record_tool_call("prior_attempts", entity_path=entity, agent="cli")
-    if json_report:
-        report = prior_attempts_report(
-            storage, entity_path=entity, description=description, fuzzy=fuzzy,
-            min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
-        )
-        rows, notices = report["attempts"], report["warnings"]
-    else:
-        rows, notices = prior_attempts_payload(
-            storage, entity_path=entity, description=description, fuzzy=fuzzy,
-            min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
-        )
     for notice in notices:
         from rich.markup import escape
 
@@ -2701,7 +2709,7 @@ def _diagnose_empty_state(storage: SelvedgeStorage) -> list[str]:
 @click.option(
     "--skip-init",
     is_flag=True,
-    help="Don't run `selvedge init` — useful when the project already has a .selvedge/.",
+    help="Don't run `selvedge init` — useful when the project already has a database.",
 )
 @click.option(
     "--skip-hook",
@@ -2723,7 +2731,7 @@ def setup(path, non_interactive, assume_yes, force, skip_init, skip_hook, skip_e
       • add the canonical instruction block to the client's project rules
       • install native lifecycle hooks for selected clients — checks watched
         schema/migration edits against recorded prior decisions
-      • run `selvedge init` if .selvedge/ doesn't exist
+      • run `selvedge init` if the project database doesn't exist
       • install the post-commit hook for git_commit backfill
 
     \b

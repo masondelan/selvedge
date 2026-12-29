@@ -289,7 +289,7 @@ selvedge log payments add --constraint "..." --stale-when "..."  # structured de
 selvedge migrate-paths                     # dry-run re-canonicalization + collisions report
 selvedge migrate-paths --apply             # write canonical entity_paths (backfill)
 selvedge stats                             # tool call coverage (per-tool, per-agent, missing-reasoning)
-selvedge doctor                            # PASS/WARN/FAIL health check (DB path, schema, hook, MCP wiring)
+selvedge doctor                            # PASS/WARN/FAIL health check (DB path, schema, hook, recorded local activity; not client wiring)
 selvedge doctor --agent codex              # project hook configuration; client activation remains unverified
 selvedge ledger --json                     # read-only decision snapshot with attribution and chain checks
 selvedge import ./migrations/              # backfill from SQL/Alembic migration files

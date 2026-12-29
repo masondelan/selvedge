@@ -205,10 +205,10 @@ def test_doctor_hook_failure_pass_when_log_clean(tmp_path):
 
 
 def test_doctor_mcp_wiring_warn_when_no_db(tmp_path):
-    """No DB file → MCP wiring is WARN."""
+    """No DB file → activity unknown; MCP wiring is not verified."""
     checks = _doctor_checks()
-    wiring = next(c for c in checks if c["label"] == "MCP wiring")
-    assert wiring["status"] == "WARN"
+    assert _status_for(checks, "MCP wiring") == "INFO"
+    assert _status_for(checks, "Recorded tool activity") == "WARN"
 
 
 def test_doctor_mcp_wiring_warn_when_no_tool_calls(tmp_path):
@@ -217,20 +217,21 @@ def test_doctor_mcp_wiring_warn_when_no_tool_calls(tmp_path):
     SelvedgeStorage(get_db_path())  # creates DB, no tool calls
 
     checks = _doctor_checks()
-    wiring = next(c for c in checks if c["label"] == "MCP wiring")
-    assert wiring["status"] == "WARN"
-    assert "no tool_calls" in wiring["detail"].lower() or "may not be connected" in wiring["detail"]
+    assert _status_for(checks, "MCP wiring") == "INFO"
+    assert _status_for(checks, "Recorded tool activity") == "WARN"
+    activity = next(c for c in checks if c["label"] == "Recorded tool activity")
+    assert "no local tool-call rows marked successful" in activity["detail"]
 
 
 def test_doctor_mcp_wiring_pass_on_recent_tool_call(tmp_path):
-    """A recent tool_call → PASS."""
+    """A recent successful tool_call → activity PASS, never wiring PASS."""
     from selvedge.config import get_db_path
     storage = SelvedgeStorage(get_db_path())
     storage.record_tool_call("log_change", entity_path="users.email", agent="claude-code")
 
     checks = _doctor_checks()
-    wiring = next(c for c in checks if c["label"] == "MCP wiring")
-    assert wiring["status"] == "PASS"
+    assert _status_for(checks, "MCP wiring") == "INFO"
+    assert _status_for(checks, "Recorded tool activity") == "PASS"
 
 
 def test_doctor_log_level_info_when_unset(tmp_path, monkeypatch):
@@ -281,6 +282,7 @@ def test_doctor_cli_json_output(runner, tmp_path):
     assert "Schema version" in labels
     assert "Post-commit hook" in labels
     assert "MCP wiring" in labels
+    assert "Recorded tool activity" in labels
     assert "SELVEDGE_LOG_LEVEL" in labels
 
 
@@ -480,3 +482,72 @@ def test_doctor_stale_decisions_in_json_labels(runner, tmp_path):
     assert rows["Stale decisions"]["status"] == "INFO"
     assert rows["Stale decisions"]["detail"]
     assert result.exit_code == 0
+
+
+def test_doctor_cli_only_call_never_verifies_mcp_wiring(runner, tmp_path):
+    from selvedge.config import get_db_path
+
+    logged = runner.invoke(cli, ["log", "export.py", "reject", "-r",
+                                 "Keep CSV as the default for existing callers."])
+    assert logged.exit_code == 0, logged.output
+    with sqlite3.connect(get_db_path()) as conn:
+        assert conn.execute("SELECT agent FROM tool_calls").fetchall() == [("cli",)]
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    checks = json.loads(result.output)["checks"]
+    assert _status_for(checks, "Recorded tool activity") == "PASS"
+    assert "completion not verified" in next(c["detail"] for c in checks if c["label"] == "Recorded tool activity")
+    wiring = next(c for c in checks if c["label"] == "MCP wiring")
+    assert wiring["status"] == "INFO" and "not verified" in wiring["detail"]
+
+
+@pytest.mark.parametrize("timestamp,success,detail", [
+    ("2027-01-01T00:00:00", 1, "invalid"),
+    ("invalid timestamp", 1, "invalid"),
+    ("2999-01-01T00:00:00Z", 1, "future"),
+    ("2999-01-01T00:00:00Z", 0, "no local tool-call rows marked successful"),
+])
+def test_doctor_bad_or_failed_activity_is_structured_warning(runner, tmp_path, timestamp, success, detail):
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    SelvedgeStorage(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO tool_calls (id,timestamp,tool_name,success) VALUES (?,?,?,?)",
+                     ("synthetic",timestamp,"diff",success))
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    checks = json.loads(result.output)["checks"]
+    activity = next(c for c in checks if c["label"] == "Recorded tool activity")
+    assert activity["status"] == "WARN" and detail in activity["detail"]
+    assert _status_for(checks, "MCP wiring") == "INFO"
+
+
+def test_doctor_ignores_failed_call_when_earlier_success_exists(tmp_path):
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    storage = SelvedgeStorage(db)
+    storage.record_tool_call("diff")
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO tool_calls (id,timestamp,tool_name,success) VALUES (?,?,?,?)",
+                     ("failed","2999-01-01T00:00:00Z","diff",0))
+    checks = _doctor_checks()
+    assert _status_for(checks, "Recorded tool activity") == "PASS"
+
+
+def test_doctor_does_not_apply_missing_migration(runner, tmp_path):
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    SelvedgeStorage(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = 4")
+        before = conn.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall()
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    checks = json.loads(result.output)["checks"]
+    assert _status_for(checks, "Schema version") == "WARN"
+    assert _status_for(checks, "Recorded tool activity") == "INFO"
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall() == before

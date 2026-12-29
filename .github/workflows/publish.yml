@@ -21,27 +21,42 @@ on:
         type: string
 
 jobs:
-  publish:
-    # Tag pushes only. A dispatch is for re-publishing the registry entry for
-    # a version PyPI already has, so re-running this would only fail on
-    # "file already exists".
+  prepare:
+    # The exact tagged tree must already have a successful main-push Tests
+    # run. Neither checkout, build, package validation nor this API read
+    # needs release-write credentials or an OIDC token.
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
-      contents: write  # needed to create GitHub Releases
-      id-token: write  # needed for OIDC trusted publishing
+      contents: read
+      actions: read
+    outputs:
+      commit: ${{ steps.test-gate.outputs.commit }}
+      version: ${{ steps.version.outputs.num }}
+      changes: ${{ steps.changelog.outputs.CHANGES }}
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+      manifest_sha256: ${{ steps.manifest.outputs.sha256 }}
 
     steps:
-      - name: Checkout
+      - name: Checkout event revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
         with:
-          fetch-depth: 0  # full history for changelog generation
+          ref: ${{ github.sha }}
+          fetch-depth: 0  # tag peeling, main ancestry and changelog
+          persist-credentials: false
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: '3.11'
+
+      - name: Require exact green main Tests receipt
+        id: test-gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(python scripts/check_release_ci.py)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - name: Install build tools
         run: pip install build
@@ -56,38 +71,125 @@ jobs:
         id: version
         run: echo "num=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
-
       - name: Generate changelog from git log
         id: changelog
         run: |
-          # Get commits since last tag
           PREV_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
           if [ -z "$PREV_TAG" ]; then
             CHANGES=$(git log --pretty=format:"- %s" HEAD)
           else
-            CHANGES=$(git log --pretty=format:"- %s" ${PREV_TAG}..HEAD)
+            CHANGES=$(git log --pretty=format:"- %s" "${PREV_TAG}..HEAD")
           fi
           echo "CHANGES<<EOF" >> "$GITHUB_OUTPUT"
           echo "$CHANGES" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
 
+      - name: Prepare exact verified artifacts and checksum manifest
+        id: manifest
+        run: |
+          mkdir release-input
+          mv dist release-input/
+          cd release-input
+          sha256sum dist/*.whl dist/*.tar.gz > SHA256SUMS
+          echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified release artifacts
+        id: artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+        with:
+          name: selvedge-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release-input/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    # Only the publish job receives PyPI OIDC and GitHub Releases write
+    # access. It downloads the same-run verified artifact, not source code.
+    needs: prepare
+    if: github.event_name == 'push' && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Require prepared artifact identity
+        env:
+          ARTIFACT_ID: ${{ needs.prepare.outputs.artifact_id }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.prepare.outputs.manifest_sha256 }}
+        run: |
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]]
+          [[ "$EXPECTED_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+
+      - name: Download exact verified release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact_id }}
+          path: release-input
+
+      - name: Verify artifacts and confirm tag has not moved
+        env:
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+          EXPECTED_MANIFEST_SHA256: ${{ needs.prepare.outputs.manifest_sha256 }}
+        run: |
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$EXPECTED_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          cd release-input
+          # Bind the manifest separately to the prepare job output; a
+          # replacement artifact cannot simply replace both files and manifest.
+          printf '%s  SHA256SUMS\n' "$EXPECTED_MANIFEST_SHA256" | sha256sum --check --strict -
+          sha256sum --check --strict SHA256SUMS
+          test "$(find dist -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
+          test "$(find dist -maxdepth 1 -name '*.whl' -type f | wc -l)" -eq 1
+          test "$(find dist -maxdepth 1 -name '*.tar.gz' -type f | wc -l)" -eq 1
+          # Public repository: read the current tag without release credentials.
+          # Annotated tags have both a tag object and a peeled commit line.
+          refs=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF" "$GITHUB_REF^{}")
+          remote_commit=$(printf '%s\n' "$refs" | awk -v ref="$GITHUB_REF" '
+            $2 == ref { tag=$1 }
+            $2 == ref "^{}" { peeled=$1 }
+            END { print peeled ? peeled : tag }
+          ')
+          test "$remote_commit" = "$EXPECTED_COMMIT"
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # release/v1
+        with:
+          packages-dir: release-input/dist/
+
+      # PyPI uploads cannot be overwritten. If the tag moves during that
+      # upload, stop here and reconcile the partial release explicitly.
+      - name: Recheck tag before GitHub Release
+        env:
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          refs=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF" "$GITHUB_REF^{}")
+          remote_commit=$(printf '%s\n' "$refs" | awk -v ref="$GITHUB_REF" '
+            $2 == ref { tag=$1 }
+            $2 == ref "^{}" { peeled=$1 }
+            END { print peeled ? peeled : tag }
+          ')
+          test "$remote_commit" = "$EXPECTED_COMMIT"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64  # v3
         with:
           name: Selvedge ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          target_commitish: ${{ needs.prepare.outputs.commit }}
           body: |
             ## What's changed
 
-            ${{ steps.changelog.outputs.CHANGES }}
+            ${{ needs.prepare.outputs.changes }}
 
             ---
 
-            **Install:** `pip install selvedge==${{ steps.version.outputs.num }}`
+            **Install:** `pip install selvedge==${{ needs.prepare.outputs.version }}`
             **PyPI:** https://pypi.org/project/selvedge/
             **Docs:** https://github.com/masondelan/selvedge/blob/main/docs/getting-started.md
-          files: dist/*
+          files: release-input/dist/*
           draft: false
           prerelease: false
 
@@ -98,7 +200,7 @@ jobs:
     # succeeds. On a dispatch the version is already on PyPI by definition,
     # and `publish` is skipped — hence `always()` plus the explicit result
     # check rather than a bare `needs:`.
-    needs: publish
+    needs: [prepare, publish]
     if: >-
       always() &&
       (github.event_name == 'workflow_dispatch' || needs.publish.result == 'success')
@@ -112,7 +214,8 @@ jobs:
         with:
           # On dispatch, take the default branch: the whole point is to ship a
           # `server.json` fix that the tag's tree does not have.
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.repository.default_branch || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.repository.default_branch || needs.prepare.outputs.commit }}
+          persist-credentials: false
 
       - name: Resolve version
         id: v
@@ -173,6 +276,22 @@ jobs:
             "https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
           echo "${MCP_PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum -c -
           tar xzf mcp-publisher.tar.gz mcp-publisher
+
+      # Dispatch is a separate registry-only recovery path and has no tag
+      # event to bind. Automatic publication must still name the tested tag.
+      - name: Recheck tag before MCP Registry authentication
+        if: github.event_name == 'push'
+        env:
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          [[ "$EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          refs=$(git ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_REF" "$GITHUB_REF^{}")
+          remote_commit=$(printf '%s\n' "$refs" | awk -v ref="$GITHUB_REF" '
+            $2 == ref { tag=$1 }
+            $2 == ref "^{}" { peeled=$1 }
+            END { print peeled ? peeled : tag }
+          ')
+          test "$remote_commit" = "$EXPECTED_COMMIT"
 
       - name: Authenticate to MCP Registry
         run: ./mcp-publisher login github-oidc

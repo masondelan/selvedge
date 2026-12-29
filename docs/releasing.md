@@ -49,6 +49,23 @@ Review and commit the metadata change. `tests/test_plugin.py` checks that the
 manifest matches the registered tools. Do not move an already published tag or
 attempt to overwrite a published npm/PyPI version.
 
+Before pushing a version tag, wait for the exact commit's main-push **Tests**
+workflow to complete successfully. The tag workflow rejects a tag outside main
+history or without the latest successful exact-commit run and all 13 required
+job receipts. If an incomplete rerun lacks some job receipts, use a full Tests
+rerun. The read-only prepare job builds and validates the distribution and
+binds its checksum manifest to that workflow run; only the downstream publish
+job receives PyPI/GitHub release-write permissions. This is a release consistency
+check within the trusted workflow, not independent artifact authenticity.
+The tag is rechecked immediately before PyPI upload, after PyPI upload before
+GitHub Release creation, and before automatic MCP Registry authentication.
+These are not an atomic release transaction; protect published tags separately.
+If a tag changes or disappears after PyPI succeeds, treat the result as a
+partial release: verify the immutable PyPI artifact/version and original tested
+commit, then reconcile the remaining destinations explicitly. Do not blindly
+rerun the publish job, overwrite a PyPI upload, or move a published version tag.
+The registry-only recovery dispatch keeps its existing behavior.
+
 ## Publish npm
 
 After PyPI serves the pinned version, run these commands from `npm/`:

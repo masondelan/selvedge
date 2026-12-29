@@ -8,10 +8,12 @@ contract callers will rely on.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 from click.testing import CliRunner
@@ -551,3 +553,74 @@ def test_doctor_does_not_apply_missing_migration(runner, tmp_path):
     assert _status_for(checks, "Recorded tool activity") == "INFO"
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall() == before
+
+
+def _db_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_doctor_existing_ledger_operational_error_is_fail(runner, monkeypatch):
+    """Unavailable ledger is not equivalent to an absent ledger."""
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    SelvedgeStorage(db)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    digest = _db_digest(db)
+    original_connect = sqlite3.connect
+
+    class LedgerErrorConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql == "SELECT version FROM schema_migrations":
+                raise sqlite3.OperationalError("synthetic ledger access denied")
+            return super().execute(sql, parameters)
+
+    def connect(*args, **kwargs):
+        return original_connect(*args, factory=LedgerErrorConnection, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 1, result.output
+    checks = json.loads(result.output)["checks"]
+    schema = next(c for c in checks if c["label"] == "Schema version")
+    assert schema["status"] == "FAIL"
+    assert "synthetic ledger access denied" in schema["detail"]
+    assert _status_for(checks, "Recorded tool activity") == "INFO"
+    assert _db_digest(db) == digest
+
+
+def test_doctor_missing_ledger_is_warning_not_write(runner):
+    """An actual old store with no ledger should still get a read-only WARN."""
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE events (id TEXT)")
+        conn.commit()
+    digest = _db_digest(db)
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    checks = json.loads(result.output)["checks"]
+    schema = next(c for c in checks if c["label"] == "Schema version")
+    assert schema["status"] == "WARN"
+    assert "missing migration(s)" in schema["detail"]
+    assert _db_digest(db) == digest
+
+
+def test_doctor_malformed_present_ledger_is_fail(runner):
+    """A missing version column in an existing ledger is an inspection error."""
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE schema_migrations (not_version INTEGER)")
+        conn.commit()
+    digest = _db_digest(db)
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 1, result.output
+    checks = json.loads(result.output)["checks"]
+    schema = next(c for c in checks if c["label"] == "Schema version")
+    assert schema["status"] == "FAIL"
+    assert "version" in schema["detail"]
+    assert _db_digest(db) == digest

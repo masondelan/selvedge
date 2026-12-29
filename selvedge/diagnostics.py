@@ -37,7 +37,7 @@ from .config import (
     resolve_db_path,
 )
 from .logging_config import LOG_LEVEL_ENV
-from .migrations import MIGRATIONS, get_applied_versions, latest_version
+from .migrations import MIGRATIONS, latest_version
 from .redaction import scan_store_for_secrets
 from .storage import SelvedgeStorage
 
@@ -137,7 +137,19 @@ def run_checks(agent: str | None = None) -> list[dict]:
     else:
         try:
             with closing(sqlite3.connect(resolved.path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
-                applied = get_applied_versions(conn)
+                # Only a genuinely absent ledger means no migrations were
+                # recorded. An inaccessible WAL/SHM or a malformed existing
+                # ledger is an inspection failure, not a migration warning.
+                # Keep catalog and ledger reads in the same read snapshot.
+                conn.execute("BEGIN")
+                ledger = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE",
+                    ("schema_migrations",),
+                ).fetchone()
+                applied = (
+                    {row[0] for row in conn.execute("SELECT version FROM schema_migrations")}
+                    if ledger is not None else set()
+                )
             declared = {m.version for m in MIGRATIONS}
             target = latest_version()
             missing = sorted(declared - applied)

@@ -8,10 +8,12 @@ contract callers will rely on.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
 import time
+from contextlib import closing
 
 import pytest
 from click.testing import CliRunner
@@ -205,10 +207,13 @@ def test_doctor_hook_failure_pass_when_log_clean(tmp_path):
 
 
 def test_doctor_mcp_wiring_warn_when_no_db(tmp_path):
-    """No DB file → MCP wiring is WARN."""
+    """No DB file → activity unknown; MCP wiring is not verified."""
     checks = _doctor_checks()
-    wiring = next(c for c in checks if c["label"] == "MCP wiring")
-    assert wiring["status"] == "WARN"
+    assert _status_for(checks, "MCP wiring") == "INFO"
+    assert _status_for(checks, "Recorded tool activity") == "WARN"
+    backup = next(c for c in checks if c["label"] == "Last backup")
+    assert backup["status"] == "INFO"
+    assert backup["detail"] == "no DB yet — nothing to back up"
 
 
 def test_doctor_mcp_wiring_warn_when_no_tool_calls(tmp_path):
@@ -217,20 +222,21 @@ def test_doctor_mcp_wiring_warn_when_no_tool_calls(tmp_path):
     SelvedgeStorage(get_db_path())  # creates DB, no tool calls
 
     checks = _doctor_checks()
-    wiring = next(c for c in checks if c["label"] == "MCP wiring")
-    assert wiring["status"] == "WARN"
-    assert "no tool_calls" in wiring["detail"].lower() or "may not be connected" in wiring["detail"]
+    assert _status_for(checks, "MCP wiring") == "INFO"
+    assert _status_for(checks, "Recorded tool activity") == "WARN"
+    activity = next(c for c in checks if c["label"] == "Recorded tool activity")
+    assert "no local tool-call rows marked successful" in activity["detail"]
 
 
 def test_doctor_mcp_wiring_pass_on_recent_tool_call(tmp_path):
-    """A recent tool_call → PASS."""
+    """A recent successful tool_call → activity PASS, never wiring PASS."""
     from selvedge.config import get_db_path
     storage = SelvedgeStorage(get_db_path())
     storage.record_tool_call("log_change", entity_path="users.email", agent="claude-code")
 
     checks = _doctor_checks()
-    wiring = next(c for c in checks if c["label"] == "MCP wiring")
-    assert wiring["status"] == "PASS"
+    assert _status_for(checks, "MCP wiring") == "INFO"
+    assert _status_for(checks, "Recorded tool activity") == "PASS"
 
 
 def test_doctor_log_level_info_when_unset(tmp_path, monkeypatch):
@@ -281,6 +287,7 @@ def test_doctor_cli_json_output(runner, tmp_path):
     assert "Schema version" in labels
     assert "Post-commit hook" in labels
     assert "MCP wiring" in labels
+    assert "Recorded tool activity" in labels
     assert "SELVEDGE_LOG_LEVEL" in labels
 
 
@@ -480,3 +487,152 @@ def test_doctor_stale_decisions_in_json_labels(runner, tmp_path):
     assert rows["Stale decisions"]["status"] == "INFO"
     assert rows["Stale decisions"]["detail"]
     assert result.exit_code == 0
+
+
+def test_doctor_cli_only_call_never_verifies_mcp_wiring(runner, tmp_path):
+    from selvedge.config import get_db_path
+
+    logged = runner.invoke(cli, ["log", "export.py", "reject", "-r",
+                                 "Keep CSV as the default for existing callers."])
+    assert logged.exit_code == 0, logged.output
+    with sqlite3.connect(get_db_path()) as conn:
+        assert conn.execute("SELECT agent FROM tool_calls").fetchall() == [("cli",)]
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    checks = json.loads(result.output)["checks"]
+    assert _status_for(checks, "Recorded tool activity") == "PASS"
+    assert "completion not verified" in next(c["detail"] for c in checks if c["label"] == "Recorded tool activity")
+    wiring = next(c for c in checks if c["label"] == "MCP wiring")
+    assert wiring["status"] == "INFO" and "not verified" in wiring["detail"]
+
+
+@pytest.mark.parametrize("timestamp,success,detail", [
+    ("2027-01-01T00:00:00", 1, "invalid"),
+    ("invalid timestamp", 1, "invalid"),
+    ("2999-01-01T00:00:00Z", 1, "future"),
+    ("2999-01-01T00:00:00Z", 0, "no local tool-call rows marked successful"),
+])
+def test_doctor_bad_or_failed_activity_is_structured_warning(runner, tmp_path, timestamp, success, detail):
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    SelvedgeStorage(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO tool_calls (id,timestamp,tool_name,success) VALUES (?,?,?,?)",
+                     ("synthetic",timestamp,"diff",success))
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    checks = json.loads(result.output)["checks"]
+    activity = next(c for c in checks if c["label"] == "Recorded tool activity")
+    assert activity["status"] == "WARN" and detail in activity["detail"]
+    assert _status_for(checks, "MCP wiring") == "INFO"
+
+
+def test_doctor_ignores_failed_call_when_earlier_success_exists(tmp_path):
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    storage = SelvedgeStorage(db)
+    storage.record_tool_call("diff")
+    with sqlite3.connect(db) as conn:
+        conn.execute("INSERT INTO tool_calls (id,timestamp,tool_name,success) VALUES (?,?,?,?)",
+                     ("failed","2999-01-01T00:00:00Z","diff",0))
+    checks = _doctor_checks()
+    assert _status_for(checks, "Recorded tool activity") == "PASS"
+
+
+def test_doctor_does_not_apply_missing_migration(runner, tmp_path):
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    SelvedgeStorage(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM schema_migrations WHERE version = 4")
+        before = conn.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall()
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    checks = json.loads(result.output)["checks"]
+    assert _status_for(checks, "Schema version") == "WARN"
+    assert _status_for(checks, "Recorded tool activity") == "INFO"
+    with sqlite3.connect(db) as conn:
+        assert conn.execute("SELECT version,name FROM schema_migrations ORDER BY version").fetchall() == before
+
+
+def _db_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_doctor_existing_ledger_operational_error_is_fail(runner, monkeypatch):
+    """Unavailable ledger is not equivalent to an absent ledger."""
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    SelvedgeStorage(db)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    digest = _db_digest(db)
+    original_connect = sqlite3.connect
+
+    class LedgerErrorConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql == "SELECT version FROM schema_migrations":
+                raise sqlite3.OperationalError("synthetic ledger access denied")
+            return super().execute(sql, parameters)
+
+    def connect(*args, **kwargs):
+        return original_connect(*args, factory=LedgerErrorConnection, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 1, result.output
+    checks = json.loads(result.output)["checks"]
+    schema = next(c for c in checks if c["label"] == "Schema version")
+    assert schema["status"] == "FAIL"
+    assert "synthetic ledger access denied" in schema["detail"]
+    assert _status_for(checks, "Recorded tool activity") == "INFO"
+    backup = next(c for c in checks if c["label"] == "Last backup")
+    assert backup["status"] == "INFO"
+    assert backup["detail"] == "database checks skipped — see Schema version"
+    assert _db_digest(db) == digest
+
+
+def test_doctor_missing_ledger_is_warning_not_write(runner):
+    """An actual old store with no ledger should still get a read-only WARN."""
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE events (id TEXT)")
+        conn.commit()
+    digest = _db_digest(db)
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 0, result.output
+    checks = json.loads(result.output)["checks"]
+    schema = next(c for c in checks if c["label"] == "Schema version")
+    assert schema["status"] == "WARN"
+    assert "missing migration(s)" in schema["detail"]
+    backup = next(c for c in checks if c["label"] == "Last backup")
+    assert backup["status"] == "INFO"
+    assert backup["detail"] == "database checks skipped — see Schema version"
+    assert _db_digest(db) == digest
+
+
+def test_doctor_malformed_present_ledger_is_fail(runner):
+    """A missing version column in an existing ledger is an inspection error."""
+    from selvedge.config import get_db_path
+
+    db = get_db_path()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE schema_migrations (not_version INTEGER)")
+        conn.commit()
+    digest = _db_digest(db)
+    result = runner.invoke(cli, ["doctor", "--json"])
+    assert result.exit_code == 1, result.output
+    checks = json.loads(result.output)["checks"]
+    schema = next(c for c in checks if c["label"] == "Schema version")
+    assert schema["status"] == "FAIL"
+    assert "version" in schema["detail"]
+    backup = next(c for c in checks if c["label"] == "Last backup")
+    assert backup["status"] == "INFO"
+    assert backup["detail"] == "database checks skipped — see Schema version"
+    assert _db_digest(db) == digest

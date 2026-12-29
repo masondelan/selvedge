@@ -256,8 +256,9 @@ def test_install_mcp_entry_replaces_wrong_typed_mcp_servers(tmp_path: Path):
 
 
 def _stub_init(project: Path) -> None:
-    """Stub init that just creates .selvedge/ — no DB touches."""
+    """Stub init that creates the expected DB path without opening SQLite."""
     (project / ".selvedge").mkdir(exist_ok=True)
+    (project / ".selvedge" / "selvedge.db").touch()
 
 
 def _stub_install_hook(project: Path) -> None:
@@ -347,7 +348,7 @@ def test_wizard_is_idempotent(fake_home: Path, fake_project: Path):
     statuses = {s.label: s.status for s in second.steps}
     assert statuses["Claude Code MCP entry"] == "noop"
     assert statuses["Claude Code prompt block"] == "noop"
-    # Init is noop because .selvedge/ already exists
+    # Init is noop because the project's database file already exists
     assert statuses["Initialize project"] == "noop"
     assert second.exit_code == 0
 

@@ -868,34 +868,47 @@ def prior_attempts(
     --json-report returns the same report. Local, deterministic, no LLM call.
     """
     storage = get_storage()
-    storage.record_tool_call("prior_attempts", entity_path=entity_path)
-    if not entity_path and not description and not fuzzy:
-        return [
-            {"error": "prior_attempts requires entity_path, description, or fuzzy"}
-        ]
-    if min_confidence not in ("proximity_high", "proximity_low"):
-        return [
-            {"error": "min_confidence must be 'proximity_high' or 'proximity_low'"}
-        ]
-    if output_format not in ("rows", "report-v1"):
-        return [{"error": "output_format must be 'rows' or 'report-v1'"}]
-    if output_format == "report-v1":
-        return prior_attempts_report(
-            storage, entity_path=entity_path, description=description, fuzzy=fuzzy,
-            min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
+
+    def failed(label: str, message: str) -> list[dict]:
+        storage.record_tool_call(
+            "prior_attempts", entity_path=entity_path, success=False, error_msg=label,
         )
-    results: list[dict] = []
-    results, _notices = prior_attempts_payload(
-        storage,
-        entity_path=entity_path,
-        description=description,
-        fuzzy=fuzzy,
-        min_confidence=min_confidence,
-        window_minutes=window_minutes,
-        limit=limit,
-    )
-    # The notices are for a human terminal; the rows already carry the same
-    # information in their always-present `note` field.
+        return [{"error": message}]
+
+    if not entity_path and not description and not fuzzy:
+        return failed("missing_query", "prior_attempts requires entity_path, description, or fuzzy")
+    if min_confidence not in ("proximity_high", "proximity_low"):
+        return failed("invalid_min_confidence", "min_confidence must be 'proximity_high' or 'proximity_low'")
+    if output_format not in ("rows", "report-v1"):
+        return failed("invalid_output_format", "output_format must be 'rows' or 'report-v1'")
+    try:
+        results: list[dict] | dict
+        if output_format == "report-v1":
+            results = prior_attempts_report(
+                storage, entity_path=entity_path, description=description, fuzzy=fuzzy,
+                min_confidence=min_confidence, window_minutes=window_minutes, limit=limit,
+            )
+        else:
+            results, _notices = prior_attempts_payload(
+                storage,
+                entity_path=entity_path,
+                description=description,
+                fuzzy=fuzzy,
+                min_confidence=min_confidence,
+                window_minutes=window_minutes,
+                limit=limit,
+            )
+            # The notices are for a human terminal; the rows already carry the same
+            # information in their always-present `note` field.
+    except Exception:
+        # Do not persist exception text, which may contain local paths or data.
+        storage.record_tool_call(
+            "prior_attempts", entity_path=entity_path, success=False, error_msg="lookup_failed",
+        )
+        raise
+    # A completed lookup, including a valid empty result, acknowledges recall.
+    # Merely calling the tool must not satisfy the pre-edit recall hook.
+    storage.record_tool_call("prior_attempts", entity_path=entity_path)
     return results
 
 

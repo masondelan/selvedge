@@ -23,6 +23,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 from . import backup as backup_mod
@@ -36,7 +37,7 @@ from .config import (
     resolve_db_path,
 )
 from .logging_config import LOG_LEVEL_ENV
-from .migrations import MIGRATIONS, get_applied_versions, latest_version
+from .migrations import MIGRATIONS, latest_version
 from .redaction import scan_store_for_secrets
 from .storage import SelvedgeStorage
 
@@ -78,15 +79,8 @@ def last_hook_failure() -> str | None:
     return lines[-1].strip() if lines else None
 
 
-def _storage() -> SelvedgeStorage:
-    """A storage handle on the resolved database."""
-    return SelvedgeStorage(get_db_path())
-
-
-# Maximum age (in seconds) for the last tool_calls entry to count as
-# "recent" — a fresher entry suggests the MCP server is actually wired up
-# to this DB right now. Tuned for typical agent-pool cadence: anything
-# inside a week feels live, anything older suggests stale wiring.
+# Maximum age (in seconds) for a local tool-call observation marked successful to
+# count as recent activity. This is not evidence of MCP transport or wiring.
 _RECENT_TOOL_CALL_SECONDS = 7 * 24 * 60 * 60
 
 
@@ -133,6 +127,8 @@ def run_checks(agent: str | None = None) -> list[dict]:
 
     # 3. Schema migration version (+ downgrade detection)
     db_exists = resolved.path.is_file()
+    storage: SelvedgeStorage | None = None
+    skipped = "database checks skipped — see Schema version" if db_exists else "no DB yet"
     if not db_exists:
         checks.append(check_row(
             "Schema version", "WARN",
@@ -140,8 +136,20 @@ def run_checks(agent: str | None = None) -> list[dict]:
         ))
     else:
         try:
-            with sqlite3.connect(resolved.path) as conn:
-                applied = get_applied_versions(conn)
+            with closing(sqlite3.connect(resolved.path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+                # Only a genuinely absent ledger means no migrations were
+                # recorded. An inaccessible WAL/SHM or a malformed existing
+                # ledger is an inspection failure, not a migration warning.
+                # Keep catalog and ledger reads in the same read snapshot.
+                conn.execute("BEGIN")
+                ledger = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name = ? COLLATE NOCASE",
+                    ("schema_migrations",),
+                ).fetchone()
+                applied = (
+                    {row[0] for row in conn.execute("SELECT version FROM schema_migrations")}
+                    if ledger is not None else set()
+                )
             declared = {m.version for m in MIGRATIONS}
             target = latest_version()
             missing = sorted(declared - applied)
@@ -158,6 +166,7 @@ def run_checks(agent: str | None = None) -> list[dict]:
                     f"and downgraded; downgrades are not supported"
                 ))
             elif not missing:
+                storage = SelvedgeStorage(resolved.path, read_only=True)
                 checks.append(check_row(
                     "Schema version", "PASS",
                     f"at v{target} (latest)"
@@ -165,11 +174,11 @@ def run_checks(agent: str | None = None) -> list[dict]:
             else:
                 checks.append(check_row(
                     "Schema version", "WARN",
-                    f"missing migration(s) {missing} — they will apply on next "
-                    f"connection through SelvedgeStorage"
+                    f"missing migration(s) {missing} — doctor has not applied them; "
+                    f"a writable storage connection will migrate the DB"
                 ))
-        except sqlite3.Error as e:
-            checks.append(check_row("Schema version", "FAIL", f"sqlite error: {e}"))
+        except (sqlite3.Error, OSError, ValueError) as e:
+            checks.append(check_row("Schema version", "FAIL", f"database inspection error: {e}"))
 
     # 4. Post-commit hook installed?
     hook_path = Path.cwd() / ".git" / "hooks" / "post-commit"
@@ -206,44 +215,50 @@ def run_checks(agent: str | None = None) -> list[dict]:
             "Last hook failure", "PASS", "no failures recorded"
         ))
 
-    # 6. Last tool_calls entry — proxy for "is the MCP server wired up"
-    if not db_exists:
-        checks.append(check_row(
-            "MCP wiring", "WARN", "no DB yet — connect the MCP server and try again"
-        ))
+    # Preserve the existing JSON label, but do not claim a transport check
+    # from rows that CLI and MCP share. The separately labelled activity row
+    # is a local observation, not proof that a particular client connected. Some
+    # callers record before the operation, so the success flag is not proof
+    # of completion either.
+    checks.append(check_row(
+        "MCP wiring", "INFO",
+        "not verified by doctor — use `selvedge demo --mcp` for the local "
+        "stdio installation check, then test a fresh session in your client",
+    ))
+    if storage is None:
+        checks.append(check_row("Recorded tool activity", "WARN" if not db_exists else "INFO", skipped))
     else:
         try:
-            storage = _storage()
-            last_ts = storage.get_last_tool_call_timestamp()
+            last_ts = storage.get_last_tool_call_timestamp(successful_only=True)
         except sqlite3.Error as e:
-            checks.append(check_row("MCP wiring", "FAIL", f"sqlite error: {e}"))
+            checks.append(check_row("Recorded tool activity", "FAIL", f"sqlite error: {e}"))
         else:
             if last_ts is None:
                 checks.append(check_row(
-                    "MCP wiring", "WARN",
-                    "no tool_calls recorded — run `selvedge setup` to wire "
-                    "Selvedge into your AI tools, or restart your agent if "
-                    "an MCP entry is already installed"
+                    "Recorded tool activity", "WARN", "no local tool-call rows marked successful"
                 ))
             else:
                 try:
                     parsed = datetime.fromisoformat(last_ts.replace("Z", "+00:00"))
+                    if parsed.tzinfo is None or parsed.utcoffset() is None:
+                        raise ValueError("timestamp lacks an offset")
                     age = (datetime.now(timezone.utc) - parsed).total_seconds()
-                    if age <= _RECENT_TOOL_CALL_SECONDS:
+                    if age < 0:
                         checks.append(check_row(
-                            "MCP wiring", "PASS", f"last tool_call at {last_ts}"
+                            "Recorded tool activity", "WARN", "timestamp of the last call marked successful is in the future"
+                        ))
+                    elif age <= _RECENT_TOOL_CALL_SECONDS:
+                        checks.append(check_row(
+                            "Recorded tool activity", "PASS", f"last local tool_call marked successful at {last_ts} (completion not verified)"
                         ))
                     else:
                         days = int(age // 86400)
                         checks.append(check_row(
-                            "MCP wiring", "WARN",
-                            f"last tool_call was {days}d ago ({last_ts}) — "
-                            f"agent may have been disconnected"
+                            "Recorded tool activity", "WARN", f"last local tool_call marked successful was {days}d ago ({last_ts}; completion not verified)"
                         ))
-                except ValueError:
+                except (AttributeError, TypeError, ValueError, OverflowError):
                     checks.append(check_row(
-                        "MCP wiring", "WARN",
-                        f"last tool_call timestamp unparseable: {last_ts}"
+                        "Recorded tool activity", "WARN", "timestamp of the last call marked successful is invalid or missing a timezone offset"
                     ))
 
     # 7. SELVEDGE_LOG_LEVEL value
@@ -286,9 +301,9 @@ def run_checks(agent: str | None = None) -> list[dict]:
                 f"{last_backup_dt.isoformat(timespec='seconds')} ({age_td.days}d ago) — "
                 f"run `selvedge backup`"
             ))
-    elif db_exists:
+    elif storage is not None:
         try:
-            event_count = SelvedgeStorage(resolved.path).count()
+            event_count = storage.count()
         except sqlite3.Error:
             event_count = 0
         if event_count >= 10_000:
@@ -304,7 +319,8 @@ def run_checks(agent: str | None = None) -> list[dict]:
             ))
     else:
         checks.append(check_row(
-            "Last backup", "INFO", "no DB yet — nothing to back up"
+            "Last backup", "INFO",
+            skipped if db_exists else "no DB yet — nothing to back up",
         ))
 
     # 9. Last prune — parsed from .selvedge/prune.log if present.
@@ -328,9 +344,9 @@ def run_checks(agent: str | None = None) -> list[dict]:
     # 10. tool_calls row count — WARN when oversized. Counter is
     # exposed as its own storage method so tests can stub it without
     # actually inserting 100k rows.
-    if db_exists:
+    if storage is not None:
         try:
-            tc_count = SelvedgeStorage(resolved.path).count_tool_calls()
+            tc_count = storage.count_tool_calls()
         except sqlite3.Error as e:
             checks.append(check_row(
                 "tool_calls size", "FAIL", f"sqlite error: {e}"
@@ -349,16 +365,16 @@ def run_checks(agent: str | None = None) -> list[dict]:
                 ))
     else:
         checks.append(check_row(
-            "tool_calls size", "INFO", "no DB yet"
+            "tool_calls size", "INFO", skipped
         ))
 
     # 11. Case-collision watch — sibling entity paths that differ only by
     # case. Canonicalization preserves case on purpose (most Linux
     # filesystems are case-sensitive), so these coexist rather than being
     # merged. WARN when present so an unintended typo collision is visible.
-    if db_exists:
+    if storage is not None:
         try:
-            collisions = SelvedgeStorage(resolved.path).find_case_collisions()
+            collisions = storage.find_case_collisions()
         except sqlite3.Error as e:
             checks.append(check_row("Case collisions", "FAIL", f"sqlite error: {e}"))
         else:
@@ -377,12 +393,12 @@ def run_checks(agent: str | None = None) -> list[dict]:
                     "no sibling paths differ only by case"
                 ))
     else:
-        checks.append(check_row("Case collisions", "INFO", "no DB yet"))
+        checks.append(check_row("Case collisions", "INFO", skipped))
 
     # 12. Entity-path migration — surface the last migrate-paths --apply run.
-    if db_exists:
+    if storage is not None:
         try:
-            last_mig = SelvedgeStorage(resolved.path).get_last_path_migration()
+            last_mig = storage.get_last_path_migration()
         except sqlite3.Error as e:
             checks.append(check_row("Path migration", "FAIL", f"sqlite error: {e}"))
         else:
@@ -399,7 +415,7 @@ def run_checks(agent: str | None = None) -> list[dict]:
                     f"row(s) rewritten, {last_mig['collisions']} collision(s))"
                 ))
     else:
-        checks.append(check_row("Path migration", "INFO", "no DB yet"))
+        checks.append(check_row("Path migration", "INFO", skipped))
 
     # 13. Stale decisions (v0.3.8) — dated decisions now due for a revisit that
     # are still in active use. Deliberately INFO-tier, NOT WARN: a decision
@@ -407,9 +423,9 @@ def run_checks(agent: str | None = None) -> list[dict]:
     # curation pass — keeping the new row out of the WARN count is how the net
     # warning total stays flat (the existing WARN rows were each reviewed and
     # still fire usefully, so none were demoted to compensate).
-    if db_exists:
+    if storage is not None:
         try:
-            stale = SelvedgeStorage(resolved.path).get_stale_decisions(limit=100)
+            stale = storage.get_stale_decisions(limit=100)
         except sqlite3.Error as e:
             checks.append(check_row("Stale decisions", "FAIL", f"sqlite error: {e}"))
         else:
@@ -428,11 +444,11 @@ def run_checks(agent: str | None = None) -> list[dict]:
                     "revisit_after passes and the entity is still in active use)"
                 ))
     else:
-        checks.append(check_row("Stale decisions", "INFO", "no DB yet"))
+        checks.append(check_row("Stale decisions", "INFO", skipped))
 
     checks.extend(_db_size_checks(resolved.path))
     checks.extend(_config_precedence_checks())
-    checks.extend(_redaction_scan_checks(resolved.path))
+    checks.extend(_redaction_scan_checks(storage, skipped))
     if agent is not None:
         checks.extend(agent_hook_checks(agent, Path.cwd()))
 
@@ -597,7 +613,7 @@ def _config_precedence_checks() -> list[dict]:
     return rows
 
 
-def _redaction_scan_checks(db_path: Path) -> list[dict]:
+def _redaction_scan_checks(storage: SelvedgeStorage | None, skipped: str) -> list[dict]:
     """Report secret-shaped strings already sitting in the store (v0.3.10).
 
     The write-time check only sees new events. This is the retrospective
@@ -605,10 +621,10 @@ def _redaction_scan_checks(db_path: Path) -> list[dict]:
     store is only honestly mitigated if a user can find out whether anything
     already landed.
     """
-    if not db_path.is_file():
-        return [check_row("Secret-shaped content", "INFO", "no DB yet")]
+    if storage is None:
+        return [check_row("Secret-shaped content", "INFO", skipped)]
     try:
-        hits = scan_store_for_secrets(SelvedgeStorage(db_path))
+        hits = scan_store_for_secrets(storage)
     except sqlite3.Error as e:
         return [check_row("Secret-shaped content", "INFO", f"scan failed: {e}")]
     if not hits:

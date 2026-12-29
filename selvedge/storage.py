@@ -1185,7 +1185,10 @@ class SelvedgeStorage:
         Paths are canonicalized here because ``tool_calls`` stores the raw
         agent-supplied value (same posture as ``get_stale_decisions``).
         """
-        clauses = ["tool_name = ?", "entity_path != ''"]
+        # Failed or rejected lookups are diagnostic receipts, not evidence
+        # that a caller completed recall. Legacy success=1 receipts retain
+        # their existing interpretation (the old schema cannot distinguish).
+        clauses = ["tool_name = ?", "entity_path != ''", "success = 1"]
         params: list = [tool_name]
         if since:
             clauses.append("timestamp >= ?")
@@ -1198,17 +1201,17 @@ class SelvedgeStorage:
             rows = conn.execute(sql, params).fetchall()
         return [canonicalize_entity_path(r["entity_path"]) for r in rows]
 
-    def get_last_tool_call_timestamp(self) -> str | None:
-        """
-        Return the most recent ``tool_calls`` timestamp, or None if empty.
+    def get_last_tool_call_timestamp(self, *, successful_only: bool = False) -> str | None:
+        """Return the latest recorded timestamp, or None when no row qualifies.
 
-        Used by ``selvedge doctor`` as a proxy for "is the agent actually
-        wired up to this DB" — a long gap (or no entries at all) usually
-        means the MCP server isn't connected to the right database.
+        Both CLI and MCP paths write these observations, sometimes before the
+        operation runs. A row marked successful is not proof of transport,
+        client wiring, activation or completion.
         """
+        where = " WHERE success = 1" if successful_only else ""
         with self._session() as conn:
             row = conn.execute(
-                "SELECT timestamp FROM tool_calls ORDER BY timestamp DESC LIMIT 1"
+                f"SELECT timestamp FROM tool_calls{where} ORDER BY timestamp DESC LIMIT 1"
             ).fetchone()
         return row[0] if row else None
 
@@ -2297,7 +2300,7 @@ class SelvedgeStorage:
             placeholders = ",".join("?" for _ in _ACTIVE_USE_TOOLS)
             tool_rows = conn.execute(
                 f"SELECT entity_path, timestamp FROM tool_calls "
-                f"WHERE tool_name IN ({placeholders}) AND entity_path != ''",
+                f"WHERE tool_name IN ({placeholders}) AND entity_path != '' AND success = 1",
                 tuple(sorted(_ACTIVE_USE_TOOLS)),
             ).fetchall()
             # Pre-parse tool-call timestamps to aware datetimes so the

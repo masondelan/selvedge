@@ -45,7 +45,7 @@ Escalate warnings to failures once your team is comfortable:
 
 ### `selvedge-doctor` — ambient health check
 
-Runs [`selvedge doctor`](architecture.md): DB path resolution, schema version (including downgrade detection), post-commit hook presence and silent hook failures, MCP wiring freshness, backup freshness, `tool_calls` table size. Exits non-zero **only on FAIL rows**, so the (more numerous) WARN/INFO rows never block anyone.
+Runs [`selvedge doctor`](architecture.md): DB path resolution, schema version (including downgrade detection), post-commit hook presence and silent hook failures, local tool activity marked successful (not completion or MCP wiring verification), backup freshness, `tool_calls` table size. Exits non-zero **only on FAIL rows**, so the (more numerous) WARN/INFO rows never block anyone.
 
 Doctor checks more surface area than a per-commit gate strictly needs, so consider running it less often than every commit:
 

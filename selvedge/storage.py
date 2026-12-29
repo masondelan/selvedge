@@ -1019,17 +1019,16 @@ class SelvedgeStorage:
 
         Emits a ``rename`` event on ``old_path`` and a ``create`` event on
         ``new_path`` whose ``metadata.renamed_from`` records the canonical old
-        path. This is the same shape the SQL DDL / Alembic importers already
-        emit internally, so a later ``blame`` / ``diff`` on the new path
-        surfaces the rename history instead of returning empty. Both paths run
+        path. Like the dual-event importer pattern, the new-path
+        ``blame`` / ``diff`` can show the create event. Prior history remains
+        on the old path; query it separately. Both paths run
         through the shared write chokepoint, so both land canonicalized.
 
         ``revisit_after`` / ``expires_when`` / ``constraint`` / ``stale_when``
-        land on the ``create`` event only. The rename event on the old path is a
-        tombstone — the entity that survives the rename is the new path, so
-        duplicating the decision onto both would make one rename surface
-        twice in ``stale`` and leave the nudge reading a value on a path
-        nobody will touch again.
+        land on the ``create`` event only. The new path represents the
+        surviving entity, so duplicating the decision onto both would make
+        one rename surface twice in ``stale`` and leave the nudge reading a
+        value on the old path.
 
         Returns the two stored events ``[rename, create]``, oldest first.
         """

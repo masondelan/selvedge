@@ -399,8 +399,8 @@ def log_change(
                 "together with change_type='rename' and put the NEW path in "
                 "entity_path. Selvedge records the dual-event rename pattern: a "
                 "'rename' event on the old path and a 'create' event on the new "
-                "path whose metadata.renamed_from points back to the old one, so "
-                "blame/diff/prior_attempts on the new path still see the history. "
+                "path with metadata.renamed_from referencing the old path. "
+                "Query the old path separately for its prior history. "
                 "Leave empty for any non-rename change."
             ),
         ),
@@ -418,7 +418,9 @@ def log_change(
     Renames: pass the new path in `entity_path`, set `change_type="rename"`,
     and pass the old path in `rename_from`. Selvedge then writes two events —
     a `rename` on the old path and a `create` on the new path with
-    `metadata.renamed_from` set — so the entity's history follows it. Example:
+    `metadata.renamed_from` set. Reads do not follow that reference; use
+    blame/diff on the new path to find it and query the old path separately
+    for prior history. Example:
 
         log_change(
             entity_path="src/auth/session.py::login",   # new path

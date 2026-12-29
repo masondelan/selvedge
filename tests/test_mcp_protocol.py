@@ -13,6 +13,7 @@ agent's MCP traffic.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -386,6 +387,87 @@ async def test_log_change_rename_dual_event_round_trip(server_params):
             )
             assert new["change_type"] == "create"
             assert new["metadata"]["renamed_from"] == "src/auth.py::login"
+
+
+def test_rename_reference_does_not_imply_automatic_history_traversal(server_params):
+    """The advertised rename contract matches actual stdio path-scoped reads."""
+    asyncio.run(_check_rename_reference_contract(server_params))
+
+
+async def _check_rename_reference_contract(server_params):
+    old_path = "src/auth.py::login"
+    new_path = "src/auth/session.py::login"
+    async with stdio_client(server_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+            assert {tool.name for tool in tools.tools} == _EXPECTED_TOOL_NAMES
+            log = next(tool for tool in tools.tools if tool.name == "log_change")
+            rename = log.inputSchema["properties"]["rename_from"]["description"]
+            assert "Query the old path separately" in rename
+            assert "Reads do not follow that reference" in log.description
+            assert "query the old path separately" in log.description
+
+            # Static manifest and actual MCP definitions must agree on the
+            # two renamed descriptions, not on unrelated schema fields.
+            manifest = json.loads(
+                (Path(__file__).resolve().parents[1] / "manifest.json").read_text()
+            )
+            listed = next(tool for tool in manifest["tools"] if tool["name"] == "log_change")
+            assert listed["description"] == log.description
+            assert listed["inputSchema"]["properties"]["rename_from"]["description"] == rename
+
+            async def call(tool, **arguments):
+                result = await session.call_tool(tool, arguments=arguments)
+                assert not result.isError, result
+                return _payload(result)
+
+            rejected = await call(
+                "log_change", entity_path=old_path, change_type="reject",
+                entity_type="function",
+                reasoning="Rejected changing authentication; keep the original behavior.",
+            )
+            renamed = await call(
+                "log_change", entity_path=new_path, change_type="rename",
+                rename_from=old_path, entity_type="function",
+                reasoning="Moved authentication function without changing its behavior.",
+                constraint="Keep the original authentication behavior.",
+                expires_when="date:2000-01-01",
+            )
+            assert rejected["status"] == renamed["status"] == "logged"
+            assert len(await call("history")) == 3
+            old = await call("blame", entity_path=old_path)
+            new = await call("blame", entity_path=new_path)
+            assert old["change_type"] == "rename"
+            assert new["change_type"] == "create"
+            assert new["id"] == renamed["id"]
+            assert new["metadata"]["renamed_from"] == old_path
+            for tool in ("diff", "history"):
+                former = await call(tool, entity_path=old_path)
+                current = await call(tool, entity_path=new_path)
+                assert [row["id"] for row in former] == [old["id"], rejected["id"]]
+                assert [row["id"] for row in current] == [renamed["id"]]
+                assert current[0]["metadata"]["renamed_from"] == old_path
+
+            # The active new-path create is hidden at the default recall
+            # threshold; a prior rejection remains available on the old path.
+            assert await call("prior_attempts", entity_path=new_path) == []
+            prior = await call("prior_attempts", entity_path=new["metadata"]["renamed_from"])
+            assert [row["id"] for row in prior] == [rejected["id"]]
+            assert prior[0]["outcome"] == "rejected"
+            report = await call(
+                "prior_attempts", entity_path=new_path,
+                min_confidence="proximity_low", output_format="report-v1",
+            )
+            assert [row["id"] for row in report["attempts"]] == [renamed["id"]]
+            assert report["attempts"][0]["metadata"]["renamed_from"] == old_path
+            assert report["integrity"]["status"] == "intact"
+
+            # The existing stale read surface preserves the stored JSON text.
+            stale = await call("stale_decisions", entity_path=new_path)
+            assert [row["id"] for row in stale] == [renamed["id"]]
+            assert isinstance(stale[0]["metadata"], str)
+            assert json.loads(stale[0]["metadata"])["renamed_from"] == old_path
 
 
 # ---------------------------------------------------------------------------

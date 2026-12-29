@@ -268,6 +268,22 @@ def _check_chain_intact(conn: sqlite3.Connection) -> CheckResult:
     or when a chained events row is absent without tombstone accounting.
     Streaming and paginated — see :func:`selvedge.chain.verify_chain`.
     """
+    # A self-consistent link digest is not proof that this version knows
+    # how to interpret a newer canonicalization or boundary record. Fail
+    # distinctly from corruption, before the v1 chain walk interprets it.
+    if chain._table_present(conn):
+        unsupported = conn.execute(
+            "SELECT seq FROM event_chain WHERE canon != ? OR canon IS NULL "
+            "OR kind NOT IN ('event', 'genesis', 'amend', 'tombstone') "
+            "OR kind IS NULL ORDER BY seq LIMIT 1",
+            (chain.CANON_VERSION,),
+        ).fetchone()
+        if unsupported is not None:
+            return _fail(
+                "chain_intact",
+                f"unsupported chain format at seq {unsupported[0]} — "
+                "cannot verify with this Selvedge version",
+            )
     res = chain.verify_chain(conn)
     if not res["table_present"] or res["records"] == 0:
         return _ok(
@@ -332,8 +348,17 @@ def run_checks(db_path: Path) -> list[CheckResult]:
         )
         return results
 
-    conn = sqlite3.connect(str(db_path))
+    # One pinned, query-only view for every check, including the chain walk
+    # and coverage. In WAL mode a legitimate concurrent prune can commit
+    # without changing this view; in rollback mode SQLite holds a read lock.
+    # Do not use immutable=1: it could ignore committed WAL content.
     try:
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        return [_fail("integrity_check", f"could not open DB for verification: {exc}")]
+    try:
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
         for check_fn in (
             _check_integrity,
             _check_schema,

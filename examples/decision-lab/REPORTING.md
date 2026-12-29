@@ -14,7 +14,7 @@ Use the run trace for the decision lookup and the checker output for scope and b
 - Scope: <OK | failed before probes | failed after probes | not checked>
 - Behavior probes: <pass | fail | blocked | not run> — <individual results if run>
 - Checker result: <pass | fail | not run> — <exit code if available>
-- Files changed: <actual_changed_paths if available>
+- Files changed: <actual_changed_paths if available, plus unexpected_paths when present>
 - Stopped at: <stage and reason if the run stopped early>
 - Notes: <optional>
 ```
@@ -29,7 +29,7 @@ overall checker failure. Reserve **blocked** for compilation or startup failures
 If the run stopped before the checker, use **not checked** for scope and **not run**
 for both probe and checker results.
 
-Omit private code, prompts, trace contents, local paths and database contents.
+Omit private code, prompts, trace contents, local paths, credentials and database contents.
 
 ## Example — plain mode
 

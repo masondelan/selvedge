@@ -630,7 +630,7 @@ def _redaction_scan_checks(storage: SelvedgeStorage | None, skipped: str) -> lis
     if not hits:
         return [check_row(
             "Secret-shaped content", "PASS",
-            "no secret-shaped strings found in stored reasoning or diffs",
+            "no secret-shaped strings found in scanned prefixes of stored reasoning/diffs or limited vendor-shape checks of decision fields (newest 5,000 events)",
         )]
     shown = ", ".join(f"{h['event_id'][:8]}:{h['pattern']}" for h in hits[:3])
     more = f" (+{len(hits) - 3} more)" if len(hits) > 3 else ""

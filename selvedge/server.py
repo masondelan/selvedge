@@ -50,6 +50,7 @@ from .presenters import (
     prior_attempts_payload,
     prior_attempts_report,
 )
+from .redaction import check_decision_field_secrets
 from .storage import SelvedgeStorage
 from .timeutil import normalize_revisit_after, parse_time_string
 from .validation import (
@@ -498,6 +499,7 @@ def log_change(
     # Runs before the event is built so what gets stored is what the
     # warnings describe.
     diff, reasoning, limit_warnings = apply_event_limits(diff, reasoning)
+    decision_warnings = check_decision_field_secrets(constraint, stale_when)
 
     try:
         if rename_from:
@@ -561,6 +563,7 @@ def log_change(
         return _error(str(e))
 
     warnings = list(limit_warnings)
+    warnings += decision_warnings
     warnings += check_reasoning_quality(reasoning)
     warnings += check_reject_reasoning(stored.change_type, reasoning)
     warnings += check_entity_path_shape(stored.entity_path, stored.entity_type)

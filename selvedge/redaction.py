@@ -123,8 +123,49 @@ def check_for_secrets(
     ]
 
 
+# New decision-field advisories intentionally use only six vendor-prefix
+# shapes. The legacy reasoning/diff scanner also accepts broad and custom
+# regexes; do not extend those potentially expensive scans to new fields.
+_DECISION_FIELD_SCAN_CHARS = 8192
+_DECISION_FIELD_LABELS = frozenset({
+    "aws-access-key-id", "github-token", "slack-token", "stripe-secret-key",
+    "openai-api-key", "google-api-key",
+})
+_DECISION_FIELD_PATTERNS = tuple(
+    (label, regex) for label, regex in _COMPILED if label in _DECISION_FIELD_LABELS
+)
+
+
+def decision_field_secret_labels(
+    constraint: str | None, stale_when: str | None,
+) -> list[str]:
+    """Report vendor-prefix shape labels from bounded decision-field prefixes."""
+    labels: list[str] = []
+    for field, value in (("constraint", constraint), ("stale_when", stale_when)):
+        if not isinstance(value, str) or not value:
+            continue
+        prefix = value[:_DECISION_FIELD_SCAN_CHARS]
+        labels.extend(
+            f"{field}:{label}" for label, regex in _DECISION_FIELD_PATTERNS
+            if regex.search(prefix)
+        )
+    return labels
+
+
+def check_decision_field_secrets(constraint: str, stale_when: str) -> list[str]:
+    """Advisory only; never edit, reject, or echo these decision fields."""
+    labels = decision_field_secret_labels(constraint, stale_when)
+    if not labels:
+        return []
+    return [
+        "possible secret in decision fields (" + ", ".join(labels)
+        + "): these values were stored as supplied. Review before sharing "
+        "the store, and rotate the credential if it is real."
+    ]
+
+
 def scan_store_for_secrets(storage: object, limit: int = 5000) -> list[dict]:
-    """Scan stored reasoning and diffs — the retrospective half of the check.
+    """Scan stored reasoning, diffs and decision fields retrospectively.
 
     The write-time check only ever sees new events, so it cannot say anything
     about what is already committed. `selvedge doctor` calls this so a user
@@ -136,20 +177,38 @@ def scan_store_for_secrets(storage: object, limit: int = 5000) -> list[dict]:
     from .config import get_setting
 
     extra = get_setting("redaction_patterns")
-    rows = storage.scan_events_for_text(limit=limit)  # type: ignore[attr-defined]
     hits: list[dict] = []
-    for row in rows:
-        labels = find_secret_shapes(row["reasoning"], extra)
-        labels += [
-            lbl for lbl in find_secret_shapes(row["diff"], extra) if lbl not in labels
-        ]
-        hits.extend(
-            {
-                "event_id": row["id"],
-                "timestamp": row["timestamp"],
-                "entity_path": row["entity_path"],
-                "pattern": label,
-            }
-            for label in labels
-        )
+    with storage._read_snapshot() as snapshot:  # type: ignore[attr-defined]
+        rows = snapshot.scan_events_for_text(limit=limit)
+        for row in rows:
+            labels = find_secret_shapes(row["reasoning"], extra)
+            labels += [
+                lbl for lbl in find_secret_shapes(row["diff"], extra) if lbl not in labels
+            ]
+            hits.extend(
+                {
+                    "event_id": row["id"],
+                    "timestamp": row["timestamp"],
+                    "entity_path": row["entity_path"],
+                    "pattern": label,
+                }
+                for label in labels
+            )
+        # Scan the additional fields separately so the legacy row shape and
+        # warning order are unchanged. The iterator reads bounded byte prefixes
+        # instead of materializing arbitrary-length decision text for 5,000 rows.
+        for row in snapshot.iter_decision_fields_for_text(
+            limit=limit, max_chars=_DECISION_FIELD_SCAN_CHARS
+        ):
+            hits.extend(
+                {
+                    "event_id": row["id"],
+                    "timestamp": row["timestamp"],
+                    "entity_path": row["entity_path"],
+                    "pattern": label,
+                }
+                for label in decision_field_secret_labels(
+                    row["constraint"], row["stale_when"]
+                )
+            )
     return hits

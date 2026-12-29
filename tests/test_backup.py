@@ -430,12 +430,9 @@ def test_last_backup_time_returns_none_when_no_snapshot_survives(db_path, monkey
 
 @pytest.mark.parametrize("transition", [False, True])
 def test_backup_directory_permission_denial_is_not_reported_empty(db_path, monkeypatch, transition):
-    import os
-
     snap = _stale_backup(db_path)
     real_stat = Path.stat
-    real_listdir = os.listdir
-    real_scandir = os.scandir
+    real_iterdir = Path.iterdir
     calls = 0
     blocked = not transition
 
@@ -448,22 +445,16 @@ def test_backup_directory_permission_denial_is_not_reported_empty(db_path, monke
                 blocked = True
         return real_stat(path, *args, **kwargs)
 
-    def deny_if_backups(path):
-        if blocked and isinstance(path, (str, bytes, os.PathLike)):
-            if os.fsdecode(path) == str(snap.parent):
-                raise PermissionError("synthetic backup directory enumeration denied")
-
-    def listdir(path='.'):
-        deny_if_backups(path)
-        return real_listdir(path)
-
-    def scandir(path='.'):
-        deny_if_backups(path)
-        return real_scandir(path)
+    def iterdir(path):
+        # Patch the public enumeration seam: Python 3.10 pathlib retains
+        # os.listdir in a class-level accessor when imported, so patching
+        # os.listdir later does not reliably simulate permission denial.
+        if blocked and path == snap.parent:
+            raise PermissionError("synthetic backup directory enumeration denied")
+        yield from real_iterdir(path)
 
     monkeypatch.setattr(Path, "stat", stat_then_disappear)
-    monkeypatch.setattr(os, "listdir", listdir)
-    monkeypatch.setattr(os, "scandir", scandir)
+    monkeypatch.setattr(Path, "iterdir", iterdir)
     result = CliRunner().invoke(cli, ["doctor", "--json"])
     assert result.exit_code == 1 and isinstance(result.exception, PermissionError), result.output
     assert not result.stdout

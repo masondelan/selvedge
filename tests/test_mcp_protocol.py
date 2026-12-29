@@ -593,3 +593,58 @@ async def test_prior_attempts_window_minutes_call_tool_bounds_and_seven_day_defa
             rejected_low = await _call_prior_attempts(session, window_minutes=0)
             assert rejected_high.isError
             assert rejected_low.isError
+
+
+def test_decision_field_secret_advisory_actual_stdio(server_params):
+    asyncio.run(_check_decision_field_secret_advisory(server_params))
+
+
+async def _check_decision_field_secret_advisory(server_params):
+    token = "ghp_" + "Z" * 36
+    secret = "sk_test_" + "x" * 24
+    async with stdio_client(server_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+            assert {t.name for t in tools.tools} == _EXPECTED_TOOL_NAMES
+            response = await session.call_tool("log_change", arguments={
+                "entity_path": "src/export.py", "entity_type": "file",
+                "change_type": "modify",
+                "reasoning": "Preserve CSV for legacy callers.",
+                "constraint": "keep CSV; " + token,
+                "stale_when": "rotate " + secret,
+            })
+            assert not response.isError
+            data = _payload(response)
+            assert set(data) == {"id", "timestamp", "status", "error", "warnings", "supersedes"}
+            assert data["status"] == "logged"
+            warning = " ".join(data["warnings"])
+            assert "github-token" in warning and "stripe-secret-key" in warning
+            assert token not in warning and secret not in warning
+            raw = _payload(await session.call_tool("history"))
+            assert raw[0]["constraint"] == "keep CSV; " + token
+            assert raw[0]["stale_when"] == "rotate " + secret
+
+
+def test_bad_decision_field_regex_does_not_fail_actual_stdio(server_params):
+    # Nonempty decision text, empty legacy reasoning/diff: isolate the new
+    # advisory from the older custom-regex path.
+    server_params.env = {**(server_params.env or {}),
+        "SELVEDGE_REDACTION_PATTERNS": "a{999999999999999999999999}"}
+    asyncio.run(_check_bad_decision_field_regex(server_params))
+
+
+async def _check_bad_decision_field_regex(server_params):
+    async with stdio_client(server_params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            response = await session.call_tool("log_change", arguments={
+                "entity_path": "src/a.py", "entity_type": "file",
+                "change_type": "add", "constraint": "test",
+            })
+            assert not response.isError
+            data = _payload(response)
+            assert data["status"] == "logged" and data["id"]
+            rows = _payload(await session.call_tool("history"))
+            assert len(rows) == 1 and rows[0]["id"] == data["id"]
+            assert rows[0]["constraint"] == "test"

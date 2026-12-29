@@ -774,6 +774,19 @@ Publishing either the digest or database is optional. Review captured reasoning
 and metadata for secrets and private information before committing or sharing
 them; a generated diff can also expose that information in CI logs.
 
+Decision constraints and `stale_when` have a separate, limited secret-shape
+advisory on interactive writes (`log_change`, `selvedge log` and
+`selvedge supersede`). It scans the first 8,192 characters for six built-in
+vendor-prefixed token shapes (AWS, GitHub, Slack, Stripe, OpenAI, Google),
+reports field and pattern names only, and never changes or removes stored
+text. It does not scan generic assignment, connection-string, bearer, JWT,
+PEM or configured custom regex shapes in these two fields, and does not run
+on Agent Trace imports. Existing reasoning/diff checks are unchanged.
+Retrospective `selvedge doctor` includes the same limited decision-field
+prefix checks in the newest 5,000 events. This is an incomplete advisory,
+not a privacy or credential scanner guarantee. Inspect original records
+before sharing; raw history and exports can contain recorded values.
+
 ---
 
 ## Coverage checking

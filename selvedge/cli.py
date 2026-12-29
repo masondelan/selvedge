@@ -54,6 +54,7 @@ from .presenters import (
     prior_attempts_payload,
     prior_attempts_report,
 )
+from .redaction import check_decision_field_secrets
 from .storage import SelvedgeStorage
 from .timeutil import normalize_revisit_after, parse_time_string, parse_window_minutes
 from .validation import (
@@ -1711,6 +1712,7 @@ def log(entity_path, change_type, diff_text, reasoning, entity_type, agent, comm
     # the two can't drift. Runs before the write, so what gets stored is what
     # the warnings describe.
     diff_text, reasoning, limit_warnings = apply_event_limits(diff_text, reasoning)
+    decision_warnings = check_decision_field_secrets(constraint, stale_when)
 
     storage = get_storage()
     # Record on the shared coverage counter, mirroring the MCP `log_change`
@@ -1800,6 +1802,7 @@ def log(entity_path, change_type, diff_text, reasoning, entity_type, agent, comm
     # Surface reasoning-quality + entity-path-shape + revisit-date warnings so
     # manual entries get the same nudges that agent-driven log_change calls do.
     warnings = list(limit_warnings)
+    warnings += decision_warnings
     warnings += check_reasoning_quality(reasoning)
     warnings += check_reject_reasoning(stored.change_type, reasoning)
     warnings += check_entity_path_shape(stored.entity_path, stored.entity_type)
@@ -1911,6 +1914,7 @@ def supersede_cmd(entity_path, reasoning, diff_text, constraint, stale_when, exp
     # Size bounds + secret-shape check, shared with the `selvedge log` and MCP
     # write paths so the guided flow can't drift from the raw one.
     diff_text, reasoning, limit_warnings = apply_event_limits(diff_text, reasoning)
+    decision_warnings = check_decision_field_secrets(constraint, stale_when)
 
     storage = get_storage()
     storage.record_tool_call("log_change", entity_path=entity_path, agent=agent or "cli")
@@ -1934,6 +1938,11 @@ def supersede_cmd(entity_path, reasoning, diff_text, constraint, stale_when, exp
         sys.exit(2)
 
     decision = storage.get_decision_status(stored.entity_path)
+
+    # The new advisory also applies to JSON mode without altering stdout or
+    # the legacy warnings suppressed by that mode.
+    for warning in decision_warnings:
+        err_console.print(f"[yellow]warning:[/yellow] {_safe_markup(warning)}")
 
     if as_json:
         click.echo(

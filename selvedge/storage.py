@@ -1721,6 +1721,39 @@ class SelvedgeStorage:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def iter_decision_fields_for_text(
+        self, *, limit: int, max_chars: int
+    ) -> Iterator[dict]:
+        """Stream bounded prefixes of the two unconstrained decision fields.
+
+        Slice encoded bytes before returning rows to Python; unlike SQLite's
+        text substr(), the BLOB slice does not stop at embedded NUL. Four
+        bytes per character covers valid Unicode in all SQLite encodings.
+        NULL and non-text legacy values are not scanned as if they were text.
+        """
+        with self._session() as conn:
+            encoding = conn.execute("PRAGMA encoding").fetchone()[0]
+            if encoding not in ("UTF-8", "UTF-16le", "UTF-16be"):
+                return
+            codec = {"UTF-8": "utf-8", "UTF-16le": "utf-16-le", "UTF-16be": "utf-16-be"}[encoding]
+            for row in conn.execute(
+                """
+                SELECT id, timestamp, entity_path,
+                  CASE WHEN typeof("constraint") = 'text'
+                       THEN substr(CAST("constraint" AS BLOB), 1, ?) END AS "constraint",
+                  CASE WHEN typeof(stale_when) = 'text'
+                       THEN substr(CAST(stale_when AS BLOB), 1, ?) END AS stale_when
+                FROM events ORDER BY timestamp DESC LIMIT ?
+                """,
+                (max_chars * 4, max_chars * 4, limit),
+            ):
+                data = dict(row)
+                for field in ("constraint", "stale_when"):
+                    value = data[field]
+                    if value is not None:
+                        data[field] = value.decode(codec, errors="ignore")[:max_chars]
+                yield data
+
     def find_case_collisions(self) -> list[dict]:
         """Return groups of distinct entity_paths that differ only by case.
 

@@ -191,7 +191,9 @@ Importers must resolve explicit supersession against the complete input batch
 before saving any event. The linked target is remapped to the receiver's
 derived ID only when both source IDs are unique, destination IDs are unique,
 and the link points to a prior event at the same path or dotted descendant,
-matching the native explicit-link rule. An equal timestamp in the affected
+matching the native explicit-link rule. Source and target must also have the
+same recorded project label (including empty labels); `--project` cannot
+make an invalid cross-project link valid. An equal timestamp in the affected
 trail is ambiguous for recall and is also rejected.
 Every identity-bearing native entry must have recognized change and entity types,
 valid timestamps, typed text and decision-state fields, and a single valid decoded

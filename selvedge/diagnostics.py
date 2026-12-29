@@ -319,7 +319,8 @@ def run_checks(agent: str | None = None) -> list[dict]:
             ))
     else:
         checks.append(check_row(
-            "Last backup", "INFO", "no DB yet — nothing to back up"
+            "Last backup", "INFO",
+            skipped if db_exists else "no DB yet — nothing to back up",
         ))
 
     # 9. Last prune — parsed from .selvedge/prune.log if present.

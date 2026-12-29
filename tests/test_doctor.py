@@ -211,6 +211,9 @@ def test_doctor_mcp_wiring_warn_when_no_db(tmp_path):
     checks = _doctor_checks()
     assert _status_for(checks, "MCP wiring") == "INFO"
     assert _status_for(checks, "Recorded tool activity") == "WARN"
+    backup = next(c for c in checks if c["label"] == "Last backup")
+    assert backup["status"] == "INFO"
+    assert backup["detail"] == "no DB yet — nothing to back up"
 
 
 def test_doctor_mcp_wiring_warn_when_no_tool_calls(tmp_path):
@@ -587,6 +590,9 @@ def test_doctor_existing_ledger_operational_error_is_fail(runner, monkeypatch):
     assert schema["status"] == "FAIL"
     assert "synthetic ledger access denied" in schema["detail"]
     assert _status_for(checks, "Recorded tool activity") == "INFO"
+    backup = next(c for c in checks if c["label"] == "Last backup")
+    assert backup["status"] == "INFO"
+    assert backup["detail"] == "database checks skipped — see Schema version"
     assert _db_digest(db) == digest
 
 
@@ -605,6 +611,9 @@ def test_doctor_missing_ledger_is_warning_not_write(runner):
     schema = next(c for c in checks if c["label"] == "Schema version")
     assert schema["status"] == "WARN"
     assert "missing migration(s)" in schema["detail"]
+    backup = next(c for c in checks if c["label"] == "Last backup")
+    assert backup["status"] == "INFO"
+    assert backup["detail"] == "database checks skipped — see Schema version"
     assert _db_digest(db) == digest
 
 
@@ -623,4 +632,7 @@ def test_doctor_malformed_present_ledger_is_fail(runner):
     schema = next(c for c in checks if c["label"] == "Schema version")
     assert schema["status"] == "FAIL"
     assert "version" in schema["detail"]
+    backup = next(c for c in checks if c["label"] == "Last backup")
+    assert backup["status"] == "INFO"
+    assert backup["detail"] == "database checks skipped — see Schema version"
     assert _db_digest(db) == digest

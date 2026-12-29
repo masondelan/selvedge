@@ -1153,7 +1153,8 @@ brand-defining release.
 - **`rename_from` parameter on `log_change`.** With `change_type="rename"`,
   records the dual-event rename pattern — a `rename` event on the old path
   plus a `create` event on the new path with `metadata.renamed_from` set —
-  so blame / diff / `prior_attempts` on the new path keep the history.
+  the reference is visible on the new path; query the old path separately
+  for its history. (Clarified: these reads do not automatically follow renames.)
   Rename is a `log_change` parameter, **not** a new tool, keeping the v0.3.7
   surface at +1. A worked rename example is in the `log_change` docstring.
 - **`selvedge migrate-paths` — one-shot entity-path backfill.** Re-

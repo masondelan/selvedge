@@ -723,6 +723,10 @@ def trace_records_to_events(records: list[dict]) -> list[dict]:
                 "ambiguous or undecodable Agent Trace supersedes target; import an unambiguous trace"
             )
         previous = by_source[target][0]
+        # Compare the recorded labels before the CLI can apply --project.
+        # Empty is a literal label here, not a wildcard or implicit default.
+        if event["project"] != previous["project"]:
+            raise AgentTraceLinkError("Agent Trace supersession crosses project labels; import a same-project link")
         if meta_by_source[target].get("change_type") not in VALID_CHANGE_TYPES:
             raise ValueError("invalid Agent Trace supersedes target verb")
         entity = canonicalize_entity_path(event["entity_path"])

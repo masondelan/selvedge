@@ -199,3 +199,88 @@ def test_interrupted_backups_do_not_evict_the_last_good_one(db_path, monkeypatch
             assert con.execute("PRAGMA integrity_check").fetchone()[0] == "ok", snap
         finally:
             con.close()
+
+
+def test_backup_preserves_unowned_part_on_failure(db_path, monkeypatch):
+    SelvedgeStorage(db_path)
+    fixed_now = datetime(2026, 5, 11, 12, 0, 0, tzinfo=timezone.utc)
+    dest = backup_mod.default_backup_path(db_path, now=fixed_now)
+    dest.parent.mkdir()
+    unowned = dest.with_name(dest.name + ".part")
+    unowned.write_bytes(b"other backup")
+    _explode_on_vacuum(monkeypatch)
+    with pytest.raises(sqlite3.OperationalError):
+        backup_mod.create_backup(db_path, now=fixed_now)
+    assert unowned.read_bytes() == b"other backup"
+    assert not dest.exists()
+    assert list(dest.parent.glob("*.part")) == [unowned]
+
+
+def test_failed_overlap_cannot_delete_successful_staging_snapshot(db_path, monkeypatch):
+    """One backup finishes VACUUM before a second backup fails; first survives."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, Lock
+
+    s = SelvedgeStorage(db_path)
+    s.log_event(ChangeEvent(entity_path="users.email", change_type="add"))
+    fixed_now = datetime(2026, 5, 11, 12, 0, 0, tzinfo=timezone.utc)
+    first_done = Event()
+    second_failed = Event()
+    lock = Lock()
+    seen_parts = []
+    real_connect = sqlite3.connect
+
+    class _OverlapConnect(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if not sql.strip().upper().startswith("VACUUM INTO"):
+                return super().execute(sql, *args, **kwargs)
+            with lock:
+                seen_parts.append(Path(args[0][0]))
+                first = len(seen_parts) == 1
+            if first:
+                result = super().execute(sql, *args, **kwargs)
+                first_done.set()
+                assert second_failed.wait(timeout=10)
+                return result
+            raise sqlite3.OperationalError("injected second backup failure")
+
+    monkeypatch.setattr(
+        backup_mod.sqlite3,
+        "connect",
+        lambda *args, **kwargs: real_connect(*args, **{**kwargs, "factory": _OverlapConnect}),
+    )
+
+    def failing_backup():
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="injected second"):
+                backup_mod.create_backup(db_path, now=fixed_now)
+        finally:
+            second_failed.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(backup_mod.create_backup, db_path, now=fixed_now)
+        assert first_done.wait(timeout=10)
+        second = pool.submit(failing_backup)
+        second.result(timeout=15)
+        result = first.result(timeout=15)
+    monkeypatch.undo()
+    assert len(set(seen_parts)) == 2
+    assert result.output_path == backup_mod.default_backup_path(db_path, now=fixed_now)
+    with sqlite3.connect(result.output_path) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT entity_path FROM events").fetchall() == [("users.email",)]
+    assert not list(result.output_path.parent.glob("*.part"))
+
+
+def test_backup_failed_publication_cleans_owned_stage(db_path, monkeypatch):
+    SelvedgeStorage(db_path)
+    target = db_path.parent / "chosen.db"
+
+    def fail_replace(*args, **kwargs):
+        raise OSError("injected publish failure")
+
+    monkeypatch.setattr(backup_mod.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="injected publish failure"):
+        backup_mod.create_backup(db_path, output=target)
+    assert not target.exists()
+    assert not list(target.parent.glob("*.part"))

@@ -41,7 +41,7 @@ from pydantic import Field
 from . import __version__
 from .config import get_db_path
 from .expires_when import validate_expires_when
-from .logging_config import configure_logging
+from .logging_config import configure_logging, configure_mcp_validation_logging
 from .models import ChangeEvent
 from .presenters import (
     BlameResult,
@@ -1037,6 +1037,7 @@ def main() -> None:
     # Configure structured logging once per process. Verbosity is controlled
     # by SELVEDGE_LOG_LEVEL (default WARNING).
     configure_logging()
+    configure_mcp_validation_logging()
 
     # Opt-in anonymous heartbeat (off by default). Safe on the stdio
     # channel: unlike the CLI's update check, telemetry never writes to

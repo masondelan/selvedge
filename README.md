@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/wordmark.svg" alt="selvedge" width="480">
+  <img src="https://raw.githubusercontent.com/masondelan/selvedge/main/docs/wordmark.svg" alt="selvedge" width="480">
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
 <p align="center">
   <a href="https://github.com/masondelan/selvedge/actions/workflows/test.yml"><img src="https://github.com/masondelan/selvedge/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
   <a href="https://pypi.org/project/selvedge/"><img src="https://img.shields.io/pypi/v/selvedge?cacheSeconds=3600" alt="PyPI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://github.com/masondelan/selvedge/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
 </p>
 
 <!-- mcp-name: io.github.masondelan/selvedge -->
@@ -80,35 +80,51 @@ sessions](https://selvedge.sh/guides/verify-first-decision/) to test your setup.
 
 ---
 
-## What's new in v0.3.20
+## What's new in v0.3.22
 
-**Recall recorded rollbacks even when their original attempt predates the store.**
-Standalone reverts, including Git imports, retain their original rationale and
-record ID. Paired reverts stay deduplicated; a targeted supersede reopens only
-its linked verdict.
+**Faster prior-attempt lookup in dense decision histories.** The storage
+implementation indexes candidate matching within its existing read snapshot
+rather than repeatedly scanning the same history. The CLI and MCP retain their
+existing output contracts. In a matched synthetic hosted benchmark, 30 warm
+samples showed p95 lookup time reductions from 55.899 to 16.804 ms at 1,000
+events and from 4,029.351 to 106.794 ms at 10,000 events. These are workload-
+specific measurements, not production latency, model-token or billing claims.
 
-Ordinary CLI `prior-attempts --json` keeps its existing row fields and empty
-list. Opt into `--json-report` or MCP `output_format="report-v1"` for explicit
-query status, warnings and a bounded integrity check of the same read snapshot.
-An intact local chain does not prove correctness or complete history. Unknown
-checks preserve recalled evidence. See the [output contract](docs/recall-output.md)
-for field definitions and work limits.
+Agent Trace import distinguishes missing supersession targets from ambiguous
+ones while retaining atomic rejection of invalid trails. The SDK 1.x server
+also filters a narrowly identified malformed-request validation warning; this
+does not suppress all logs or establish a blanket privacy guarantee.
+No new runtime dependencies, database migrations or MCP tools.
 
-No new runtime dependencies, migrations, tools or external services. Python 3.10
-compatibility remains in this patch; use supported Python 3.11–3.14 for new
-installations. Python 3.15 is not yet in Selvedge's tested matrix.
+**Independent automated smoke test (December 28, 2026, 18:51 UTC).**
+[AddonAudit's report](https://addonaudit.com/addon/io-github-masondelan-selvedge/)
+records all eight checks passing for the published PyPI package `selvedge==0.3.22`.
+In its network-disabled sandbox, without credentials, the MCP handshake completed
+in 1,124 ms, eight tools were listed, and three separate no-argument read-only
+tool calls (`history`, `prior_attempts`, `stale_decisions`) answered without errors.
+See the [raw audit results](https://addonaudit.com/audits/io-github-masondelan-selvedge.json).
+This is a dated automated smoke test, not a security certification, a guarantee
+of correct decision recall on seeded data, or evidence of agent edits.
 
 ---
 
-## What's new in v0.3.19
+## What's new in v0.3.21
 
-**Read an existing decision store without enabling SQL writes.**
-Use `SelvedgeStorage(path, read_only=True)` from Python. It checks the
-store's current schema without initializing or migrating it, and reads
-committed WAL data. Default writable access is unchanged. Each call has
-its own snapshot; SQLite may still create or update WAL/SHM sidecars.
-This is not filesystem write confinement or an authorization boundary.
-See the [read-only library contract](docs/library-read-only.md).
+**Preserve more decision state when transferring Agent Trace records.**
+Ordinary and collapsed Agent Trace export/import now retain
+`revisit_after`, `expires_when`, `constraint` and `stale_when`. An overdue
+rejection remains visible in the receiving store's stale-decision report.
+
+Native transfers of complete, unambiguous decision trails into disjoint receiver
+history now preserve explicit supersession targets and per-event times in
+collapsed exports. Malformed or overlapping linked trails fail without writes
+instead of reopening a different verdict. Older exports without the target IDs
+cannot reconstruct those links; this is not arbitrary merge fidelity or proof
+that the supplied records are authentic. See the [Agent Trace contract](https://github.com/masondelan/selvedge/blob/main/docs/agent-trace-interop.md#explicit-supersession-and-collapsed-timestamps).
+
+Package-description links now use durable URLs instead of repository-relative
+paths. The publishing workflow checks the release tag, source versions and
+built package metadata before uploading to PyPI.
 
 ---
 
@@ -116,7 +132,7 @@ See the [read-only library contract](docs/library-read-only.md).
 
 <p align="center">
   <a href="https://selvedge.sh/start/how-it-works/">
-    <img src="docs/ecosystem.svg" alt="An agent saves a decision through MCP or CLI. Selvedge stores its reason and rejected alternatives locally. A later session retrieves the record before editing. Git, code review and observability keep their existing roles." width="800">
+    <img src="https://raw.githubusercontent.com/masondelan/selvedge/main/docs/ecosystem.svg" alt="An agent saves a decision through MCP or CLI. Selvedge stores its reason and rejected alternatives locally. A later session retrieves the record before editing. Git, code review and observability keep their existing roles." width="800">
   </a>
 </p>
 
@@ -130,7 +146,7 @@ See the [read-only library contract](docs/library-read-only.md).
 Git keeps the code history; review tools check changes; observability shows
 runtime behavior. Selvedge adds the recorded reasons behind decisions.
 [How it works](https://selvedge.sh/start/how-it-works/) ·
-[Agent Trace interchange](docs/agent-trace-interop.md)
+[Agent Trace interchange](https://github.com/masondelan/selvedge/blob/main/docs/agent-trace-interop.md)
 
 ---
 
@@ -145,9 +161,33 @@ Choose the simplest memory mechanism that fits your workflow:
 | Who changed a line and when | Git history and attribution tools | The stated reason and earlier approaches for an entity |
 | Carry recorded decisions into another session or client | Shared project documentation | MCP and CLI retrieval from the same local database |
 
-These approaches can be used together. Read the [source-linked comparison](https://selvedge.sh/compare/codebase-memory-mcp-servers/)
+These approaches can be used together. If you also need a dedicated tool,
+compare the workflows each project documents:
+
+| Tool | Useful starting point for |
+| --- | --- |
+| [PROJECTMEM](https://github.com/riponcm/projectmem/blob/v0.3.8/README.md) | A local typed log of attempts, decisions and project history, with stale-context warnings |
+| [Repowise](https://github.com/repowise-dev/repowise/blob/v0.65.0/docs/layers/DECISIONS.md) | A code graph connecting decisions, alternatives and evidence to governed files |
+| [Entire CLI](https://github.com/entireio/cli/blob/v0.14.1/README.md) + [Entire Brain](https://github.com/entireio/entire-brain/blob/v0.6.0/README.md) | Session checkpoints and durable facts, including earlier attempts and their outcomes |
+| [AsDecided](https://github.com/asdecided/core/blob/afc99a024535b068cbbae3f61387f20c67f592e0/docs/federation.md) | Versioned Markdown decisions and explicitly pinned federation across independently owned corpora |
+| [OpenLore](https://github.com/clay-good/OpenLore/blob/77eefd612802c51cb4ee01de2791df9a8e9adf46/README.md) | A graph linking code, tests and decisions, with symbol staleness and decision lifecycle records (including some rejection history) |
+| [Archgate](https://github.com/archgate/cli/blob/v0.63.1/README.md) | Architecture decision records with executable repository checks |
+| [Graphiti](https://github.com/getzep/graphiti/blob/v1.0.1/README.md) / [CodeRabbit](https://docs.coderabbit.ai/pr-reviews/review-instructions) | Temporal knowledge graphs / pull request review instructions and contextual checks, respectively |
+
+Choose Selvedge when you want to record the stated reason, rejected or reverted
+approaches and explicit conditions for revisiting a specific code entity, then
+query those records from different agent clients through MCP or the CLI.
+In v0.3.22, the local SQLite store and ordinary retrieval need no account or LLM
+calls; connected agents may still send retrieved context to their model
+providers. Agent Trace interchange preserves supported decision metadata,
+subject to its documented field mapping and validation limits.
+
+The table summarizes source-documented capabilities reviewed December 24, 2026
+(Pacific time), not measured relative performance or an exhaustive feature
+checklist. See [decision-memory tools compared](https://selvedge.sh/compare/decision-memory-tools/),
+[codebase-memory tools](https://selvedge.sh/compare/codebase-memory-mcp-servers/)
 and [instructions versus ADRs versus decision memory](https://selvedge.sh/compare/instructions-and-adrs/)
-for specific selection criteria and limitations.
+for selection criteria and limitations.
 
 **Why entity history matters.** `users.email`, `env/STRIPE_SECRET_KEY`,
 `api/v1/checkout` and `deps/stripe` remain useful query targets when their code
@@ -166,7 +206,7 @@ variables, routes and functions.
 **Agent Trace interchange.** `selvedge export --format agent-trace` and
 `selvedge import --format agent-trace` exchange Agent Trace v0.1.0 records.
 Reasoning and entity history travel in the `dev.selvedge` metadata.
-The [mapping and limits](docs/agent-trace-interop.md) document the format;
+The [mapping and limits](https://github.com/masondelan/selvedge/blob/main/docs/agent-trace-interop.md) document the format;
 Selvedge vendors the schema and has no runtime dependency on the upstream project.
 
 ---
@@ -212,7 +252,7 @@ and [cross-agent handoff guide](https://selvedge.sh/guides/share-memory-between-
 for observable checks. MCP access does not automatically capture every decision: the installed
 instructions guide the agent to use it. Native lifecycle adapters cover supported client events; startup delivery,
 watched-edit checks and compaction notifications vary by harness. See the
-[agent hook guide](docs/agent-hooks.md) before enabling them.
+[agent hook guide](https://github.com/masondelan/selvedge/blob/main/docs/agent-hooks.md) before enabling them.
 
 For CI bootstrap or `devcontainer.json` `postCreateCommand`:
 ```bash
@@ -554,7 +594,7 @@ Unavailable/partial chains, larger stores and check errors remain unknown.
 An intact chain does not prove correctness, identity, authenticity or complete
 history. `confidence: "exact"` describes recorded provenance; no-match is not
 approval. Run `selvedge verify` for the full local audit. No new dependency or
-external service is used. See [the output contract](docs/recall-output.md) for
+external service is used. See [the output contract](https://github.com/masondelan/selvedge/blob/main/docs/recall-output.md) for
 exact fields, compatibility behavior and limits.
 
 ---
@@ -769,7 +809,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0            # full history so commits can be matched
-      - uses: masondelan/selvedge@v0.3.20   # pin to a release tag (or @main for latest)
+      - uses: masondelan/selvedge@v0.3.22   # pin to a release tag (or @main for latest)
         with:
           since: 30d
           fail-under: "0.5"         # optional: fail below 50% coverage; omit to report only
@@ -787,7 +827,7 @@ git history (`fetch-depth: 0`). Inputs: `since`, `window`, `limit`,
 
 ## Contributing
 
-Read the [feedback and review process](docs/community-feedback.md) for reporting problems, evaluating feature requests and following up on discussions.
+Read the [feedback and review process](https://github.com/masondelan/selvedge/blob/main/docs/community-feedback.md) for reporting problems, evaluating feature requests and following up on discussions.
 
 ```bash
 git clone https://github.com/masondelan/selvedge
@@ -802,11 +842,11 @@ See `CLAUDE.md` for architecture details and the phase roadmap.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/masondelan/selvedge/blob/main/LICENSE).
 
 ### Decision context for reviewers
 
-The [shared ledger and PR review Action](docs/review-context.md) shows recorded
+The [shared ledger and PR review Action](https://github.com/masondelan/selvedge/blob/main/docs/review-context.md) shows recorded
 reasons, rejected paths, actor/session attribution and integrity for touched
-entities. The [matched injection pilot](bench/decision_memory/results/2026-10-01/)
+entities. The [matched injection pilot](https://github.com/masondelan/selvedge/tree/main/bench/decision_memory/results/2026-10-01/)
 reports every trial and limits its conclusion to the tested synthetic tasks.

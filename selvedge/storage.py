@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 import uuid
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -220,6 +221,29 @@ def canonicalize_entity_path(entity_path: str) -> str:
     canonical = _MULTI_SLASH_RE.sub("/", canonical)
     canonical = _LEADING_DOT_SLASH_RE.sub("", canonical)
     return canonical or trimmed
+
+
+# SQLite's built-in LIKE folds ASCII letters only. Match the read-side
+# exact equality OR escaped dotted-prefix predicate for import conflict
+# checks; do not change stored case or explicitly linked target eligibility.
+_SQLITE_LIKE_ASCII_FOLD = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
+)
+
+
+def matches_dotted_entity_query(entity_path: str, query_path: str) -> bool:
+    """Match the storage's binary equality or escaped dotted-prefix LIKE.
+
+    Inputs are canonical paths; punctuation is literal, just as in _escape_like.
+    LIKE also stops at an embedded NUL, unlike SQL binary equality.
+    """
+    if entity_path == query_path:
+        return True
+    candidate = entity_path.split("\0", 1)[0].translate(_SQLITE_LIKE_ASCII_FOLD)
+    prefix = query_path.split("\0", 1)[0].translate(_SQLITE_LIKE_ASCII_FOLD)
+    if "\0" in query_path:
+        return candidate == prefix
+    return candidate.startswith(prefix + ".")
 
 
 def _parse_iso(ts: str) -> datetime:
@@ -836,7 +860,9 @@ class SelvedgeStorage:
         return event
 
     @_retry_on_locked
-    def log_event_batch(self, events: Iterable[ChangeEvent]) -> list[ChangeEvent]:
+    def log_event_batch(
+        self, events: Iterable[ChangeEvent], *, require_disjoint_paths: Iterable[str] = ()
+    ) -> list[ChangeEvent]:
         """
         Persist multiple ChangeEvents in a single transaction.
 
@@ -852,7 +878,19 @@ class SelvedgeStorage:
         if not events:
             return events
         rows = [self._event_row(self._normalize_for_storage(e)) for e in events]
+        disjoint = {canonicalize_entity_path(path) for path in require_disjoint_paths}
         with self._session(immediate=True) as conn:
+            if disjoint:
+                # Include older pre-canonicalization rows; applying exactly
+                # the storage normalization prevents alias bypass.
+                for row in conn.execute("SELECT DISTINCT entity_path FROM events"):
+                    existing = canonicalize_entity_path(row["entity_path"])
+                    if any(
+                        matches_dotted_entity_query(existing, path)
+                        or matches_dotted_entity_query(path, existing)
+                        for path in disjoint
+                    ):
+                        raise ValueError("receiver already contains history overlapping an explicit imported decision")
             conn.executemany(self._INSERT_SQL, rows)
             chain.append_event_records(conn, events)
         return events
@@ -1852,6 +1890,28 @@ class SelvedgeStorage:
             supersede_events = [e for e in events if e["change_type"] == "supersede"]
             path_status = _derive_path_status(events)
 
+            # A dense path can otherwise scan every removal for every
+            # attempt (and every id-less supersede). Small paths keep the
+            # original scan to avoid building an index they do not need.
+            # The SQL order is lexical, so legacy mixed-offset/precision
+            # timestamps may not be chronological. Never sort those rows:
+            # the original walk deliberately selects in SQL order.
+            removal_times: list[datetime] | None = None
+            # Conservative cutoff: the work estimate cannot reach 4096
+            # on paths with <=127 rows, keeping ordinary histories on the
+            # legacy scan while indexing genuinely dense timelines.
+            dense = len(removals) * max(1, len(events) - len(removals)) >= 4096
+            if dense:
+                try:
+                    parsed = [_parse_iso(rm["timestamp"]) for rm in removals]
+                    if all(a <= b for a, b in zip(parsed, parsed[1:], strict=False)):
+                        removal_times = parsed
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    # Preserve the legacy scan's lazy error behavior. An
+                    # invalid tail may never be reached by a first-match
+                    # attempt, so building the index must not raise.
+                    pass
+
             # Resolve each ID-LESS supersede to the single removal it
             # re-opens: the most recent removal at its write time — the same
             # rule log_supersede's auto-link applies (GitHub issue #30: the
@@ -1863,20 +1923,40 @@ class SelvedgeStorage:
             for s in supersede_events:
                 if s["supersedes"]:
                     continue
-                linked = _idless_supersede_target_id(removals, s["timestamp"])
+                if removal_times is None:
+                    linked = _idless_supersede_target_id(removals, s["timestamp"])
+                else:
+                    index = bisect_right(removal_times, _parse_iso(s["timestamp"])) - 1
+                    linked = removals[index]["id"] if index >= 0 else ""
                 if linked:
                     idless_targets[s["id"]] = linked
+
+            # Match next(...) in original order, not the last supersede.
+            # Retain the original scanner for unusual legacy removal IDs:
+            # the old comparison can match an empty or NULL target.
+            first_supersedes: dict[str, dict] | None = None
+            if dense and all(
+                isinstance(rm["id"], str) and rm["id"] for rm in removals
+            ):
+                first_supersedes = {}
+                for s in supersede_events:
+                    for target in (s["supersedes"], idless_targets.get(s["id"])):
+                        if isinstance(target, str) and target:
+                            first_supersedes.setdefault(target, s)
 
             def _superseding_of(
                 closed: dict,
                 supersede_events: list[dict] = supersede_events,
                 idless_targets: dict[str, str] = idless_targets,
+                first_supersedes: dict[str, dict] | None = first_supersedes,
             ) -> dict | None:
                 """The supersede that re-opens ``closed``, or None.
 
                 An explicit id-link only re-opens ITS removal; an id-less
                 supersede only re-opens the one removal it resolves to.
                 """
+                if first_supersedes is not None:
+                    return first_supersedes.get(closed["id"])
                 return next(
                     (
                         s
@@ -1893,14 +1973,18 @@ class SelvedgeStorage:
                 if e["change_type"] in _REMOVAL_CHANGE_TYPES:
                     continue  # removals surface via the attempt they close
                 attempt_ts = _parse_iso(e["timestamp"])
-                closing = next(
-                    (
-                        rm
-                        for rm in removals
-                        if _parse_iso(rm["timestamp"]) >= attempt_ts
-                    ),
-                    None,
-                )
+                if removal_times is None:
+                    closing = next(
+                        (
+                            rm
+                            for rm in removals
+                            if _parse_iso(rm["timestamp"]) >= attempt_ts
+                        ),
+                        None,
+                    )
+                else:
+                    index = bisect_left(removal_times, attempt_ts)
+                    closing = removals[index] if index < len(removals) else None
                 if closing is not None:
                     closing_ids.add(closing["id"])
                 paired.append((e, closing))

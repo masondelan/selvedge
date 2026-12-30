@@ -549,10 +549,10 @@ def read_touched_entities(state_dir: Path, session_id: str) -> list[str]:
     return [t for t in touched if isinstance(t, str) and t]
 
 
-def _queried_this_session(
+def _unqueried_this_session(
     storage: SelvedgeStorage, entities: list[str], window_start: datetime
-) -> bool:
-    """True if prior_attempts was queried for any related entity in-window."""
+) -> list[str]:
+    """Distinct affected entities without a related successful in-window query."""
     # Reached only on the block path, where a reverted decision was already
     # found — so the import cost lands on the rare call, not the common one.
     from ..storage import _paths_related, canonicalize_entity_path
@@ -560,11 +560,11 @@ def _queried_this_session(
 
     since = normalize_timestamp(window_start.astimezone(timezone.utc).isoformat())
     queried = storage.get_tool_query_paths("prior_attempts", since=since)
-    return any(
-        _paths_related(q, canonicalize_entity_path(entity))
-        for q in queried
-        for entity in entities
-    )
+    required = dict.fromkeys(canonicalize_entity_path(entity) for entity in entities)
+    return [
+        entity for entity in required
+        if not any(_paths_related(q, entity) for q in queried)
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -603,9 +603,11 @@ def _block_message(blocked: list[dict]) -> str:
         lines.append("")
     entity = blocked[0]["entity"]
     lines += [
-        "Before repeating this change, check the prior attempts — call the "
-        f"prior_attempts MCP tool (or run `selvedge prior-attempts '{entity}'`), "
-        "then retry this edit; it will be allowed once the check is on record.",
+        "Before repeating this change, check the prior attempts for each "
+        "listed entity — call the "
+        f"prior_attempts MCP tool (or run `selvedge prior-attempts '{entity}'`). "
+        "Retry after the checks; the edit remains blocked while any affected "
+        "reverted entity is unchecked.",
         "If the old constraint no longer holds, re-open the decision "
         f"explicitly: `selvedge supersede '{entity}' --reasoning \"...\"`.",
         "(bypass for this shell: SELVEDGE_HOOK_DISABLE=1)",
@@ -692,15 +694,17 @@ def evaluate(payload: dict, *, now: datetime | None = None) -> Decision:
     session_id = _sanitize_session_id(payload.get("session_id"))
     state_dir = db_path.parent / "hook_sessions"
     window_start = _session_window_start(state_dir, session_id, now)
-    if _queried_this_session(
-        storage, [b["entity"] for b in blocked], window_start
-    ):
+    blocked_by_entity = {b["entity"]: b for b in blocked}
+    unqueried = _unqueried_this_session(
+        storage, list(blocked_by_entity), window_start
+    )
+    if not unqueried:
         return Decision("allow", reason="prior_attempts checked this session")
 
     return Decision(
         "block",
-        reason=_block_message(blocked),
-        blocked_entities=[b["entity"] for b in blocked],
+        reason=_block_message([blocked_by_entity[entity] for entity in unqueried]),
+        blocked_entities=unqueried,
     )
 
 

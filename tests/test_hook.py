@@ -272,6 +272,104 @@ def test_query_then_retry_unblocks(project):
     assert "checked this session" in retry.reason
 
 
+@pytest.mark.parametrize("duplicate", [False, True])
+def test_batch_recall_requires_every_reverted_path(project, duplicate):
+    storage = _storage(project)
+    paths = ["migrations/one.sql", "migrations/two.sql"]
+    for path in paths:
+        _seed_reverted(storage, path)
+        file = project / path
+        file.parent.mkdir(exist_ok=True)
+        file.write_text("-- unchanged fixture\n")
+    before = {
+        path: ((project / path).read_bytes(), (project / path).stat().st_mtime_ns)
+        for path in paths
+    }
+    payload = {
+        "session_id": "batch",
+        "cwd": str(project),
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": "touch " + " ".join(paths + ([paths[0]] if duplicate else [])),
+        },
+    }
+
+    def check(expected):
+        # Both actual hook CLI entry points only evaluate the payload.
+        args = [sys.executable, "-m", "selvedge.hooks.cli", "pretooluse"]
+        native = subprocess.run(
+            [*args, "--dry-run"], input=json.dumps(payload),
+            text=True, capture_output=True, check=True, cwd=project,
+        )
+        codex = subprocess.run(
+            [*args, "--agent", "codex", "--dry-run"], input=json.dumps(payload),
+            text=True, capture_output=True, check=True, cwd=project,
+        )
+        result = json.loads(native.stdout)
+        adapter = json.loads(codex.stdout)["output"]
+        decision = adapter.get("hookSpecificOutput", {}).get("permissionDecision")
+        assert result["action"] == ("block" if expected else "allow")
+        assert (decision == "deny") is bool(expected)
+        assert result["blocked_entities"] == expected
+        if expected:
+            assert f"prior-attempts '{expected[0]}'" in result["reason"]
+        else:
+            assert result["reason"] == "prior_attempts checked this session"
+
+    def recall(path):
+        result = subprocess.run(
+            [sys.executable, "-c", "from selvedge.cli import cli; cli()",
+             "prior-attempts", path, "--json-report"],
+            text=True, capture_output=True, check=True, cwd=project,
+        )
+        assert json.loads(result.stdout)["query_status"] == "matched"
+
+    check(paths)
+    storage.record_tool_call("prior_attempts", entity_path="migrations/unrelated.sql")
+    storage.record_tool_call("prior_attempts", entity_path=paths[1], success=False)
+    check(paths)
+    recall(paths[0])
+    check(paths[1:])
+    recall(paths[1])
+    check([])
+    # The native and adapter hooks never executed the proposed touch command.
+    assert before == {
+        path: ((project / path).read_bytes(), (project / path).stat().st_mtime_ns)
+        for path in paths
+    }
+    # Existing permissive recent-query window across sessions is unchanged.
+    payload["session_id"] = "another-session"
+    check([])
+
+
+def test_batch_recall_excludes_reopened_and_untracked_paths(project):
+    storage = _storage(project)
+    paths = ["migrations/first.sql", "migrations/reopened.sql", "src/untracked.py"]
+    for path in paths:
+        _seed_reverted(storage, path)
+    storage.log_supersede(paths[1], reasoning="Constraint lifted by an approved redesign.")
+    payload = {
+        "session_id": "batch",
+        "cwd": str(project),
+        "tool_name": "Bash",
+        "tool_input": {"command": "touch " + " ".join(paths)},
+    }
+    assert hook.evaluate(payload).blocked_entities == paths[:1]
+    storage.record_tool_call("prior_attempts", entity_path=paths[0])
+    assert hook.evaluate(payload).action == "allow"
+
+
+def test_batch_recall_retains_shared_logical_prefix(project):
+    storage = _storage(project)
+    entities = ["users.auth_token", "users.refresh_token"]
+    for entity in entities:
+        _seed_reverted(storage, entity)
+    payload = _edit_payload(project, "migrations/one.sql", " ".join(entities))
+    assert hook.evaluate(payload).blocked_entities == entities
+    storage.record_tool_call("prior_attempts", entity_path="users")
+    assert hook.evaluate(payload).action == "allow"
+
+
 def test_prefix_query_unblocks(project):
     storage = _storage(project)
     _seed_reverted(storage, "users.auth_token")

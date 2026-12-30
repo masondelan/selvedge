@@ -31,6 +31,10 @@ over stdio, or use the CLI from an agent with shell access. Decisions stay in
 the same SQLite store in `.selvedge/` when you switch tools.
 No hosted account is required; core storage and retrieval make no LLM calls.
 
+The [official MCP Registry identifier](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.masondelan%2Fselvedge/versions/latest) is `io.github.masondelan/selvedge`, and the PyPI package is `selvedge`.
+With uv installed, the unpinned local stdio launcher is `uvx --from selvedge selvedge-server`.
+See the [FAQ](https://selvedge.sh/project/faq/) for package identity and connection details.
+
 **See what survives a restart.** In the synthetic `selvedge demo --mcp` run,
 Selvedge saves a decision rejecting plaintext API-key storage in `users.api_key`,
 then retrieves the same reason from a fresh local MCP server process. Excerpt:

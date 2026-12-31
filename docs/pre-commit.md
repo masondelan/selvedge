@@ -1,8 +1,8 @@
 # Using Selvedge with the pre-commit framework
 
-Selvedge ships hook definitions for [pre-commit](https://pre-commit.com), so any repo that uses Selvedge can gate commits on the health of its `.selvedge/` store with three lines of config. Both hooks are deterministic CLI commands — no LLM calls, no network, no dependencies beyond Selvedge itself.
+Selvedge ships hook definitions for [pre-commit](https://pre-commit.com), so any repo that uses Selvedge can gate commits on the health of its `.selvedge/` store with three lines of config. Both hooks run deterministic local checks without LLM calls. Initial pre-commit environment creation installs Selvedge and its dependencies. Normal CLI startup can run a background PyPI version check and an opt-in heartbeat (off by default). To disable those two requests for hook runs, set `SELVEDGE_NO_UPDATE_CHECK=1` and `SELVEDGE_TELEMETRY=0` in the environment.
 
-> Availability: the hook definitions live in `.pre-commit-hooks.yaml` at the repo root, so `rev:` must point at a tag (or commit SHA) that contains that file. The first release tag carrying it is the one after v0.3.9 — until then, pin a commit SHA from `main`.
+> Availability: the hook definitions live in `.pre-commit-hooks.yaml` at the repo root. Both v0.3.10 and v0.3.22 contain that file. The examples below use the published v0.3.22 release; pin a reviewed release tag or commit SHA containing the definitions.
 
 ## Quickstart
 
@@ -11,7 +11,7 @@ Add to your repo's `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/masondelan/selvedge
-    rev: v0.3.10  # or a commit SHA that contains .pre-commit-hooks.yaml
+    rev: v0.3.22  # or a reviewed commit SHA containing .pre-commit-hooks.yaml
     hooks:
       - id: selvedge-verify
 ```
@@ -45,7 +45,7 @@ Escalate warnings to failures once your team is comfortable:
 
 ### `selvedge-doctor` — ambient health check
 
-Runs [`selvedge doctor`](architecture.md): DB path resolution, schema version (including downgrade detection), post-commit hook presence and silent hook failures, local tool activity marked successful (not completion or MCP wiring verification), backup freshness, `tool_calls` table size. Exits non-zero **only on FAIL rows**, so the (more numerous) WARN/INFO rows never block anyone.
+Runs [`selvedge doctor`](architecture.md): DB path resolution, schema version (including downgrade detection), post-commit hook presence and silent hook failures, recorded local tool activity (not proof of task completion or MCP wiring), backup freshness, `tool_calls` table size. Exits non-zero **only on FAIL rows**, so the (more numerous) WARN/INFO rows never block anyone.
 
 Doctor checks more surface area than a per-commit gate strictly needs, so consider running it less often than every commit:
 
@@ -59,16 +59,16 @@ Doctor checks more surface area than a per-commit gate strictly needs, so consid
 ```yaml
 repos:
   - repo: https://github.com/masondelan/selvedge
-    rev: v0.3.10
+    rev: v0.3.22
     hooks:
       - id: selvedge-verify           # every commit: store must be sound
-      - id: selvedge-doctor           # every push: wiring must be healthy
+      - id: selvedge-doctor           # every push: check ambient state
         stages: [pre-push]
 ```
 
 ## Behavior notes
 
 - Both hooks set `pass_filenames: false` and `always_run: true` — they check the store, not the staged files, so they run on every commit regardless of which paths changed.
-- The store is resolved through Selvedge's normal precedence chain: `SELVEDGE_DB` env var first, then walking up from the working directory to the nearest `.selvedge/`. CI jobs that keep the DB somewhere unusual can export `SELVEDGE_DB` before the hook runs.
+- The store is resolved through Selvedge's normal precedence chain: `SELVEDGE_DB` env var first, then walking up from the working directory to the nearest existing `.selvedge/selvedge.db` file, then the home-directory fallback `~/.selvedge/selvedge.db`. Set `SELVEDGE_DB` to the intended existing project database before running hooks in CI; a healthy unrelated fallback store is not proof that this project's store was checked.
 - Exit codes are the documented CLI contract: `selvedge verify` — 0 clean or warn-only, 1 on any must-fail (or any warn with `--strict`); `selvedge doctor` — 0 unless a check FAILs.
 - For commit-coverage *reporting* (what fraction of commits have logged events nearby), use `selvedge stats --json` in a scheduled CI job rather than a commit gate — coverage is a trailing metric, not a per-commit invariant.

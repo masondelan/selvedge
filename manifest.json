@@ -259,7 +259,7 @@
     {
       "name": "blame",
       "title": "Blame an entity",
-      "description": "Most recent change to an entity — what changed, when, who, why.\n\nLike `git blame` but for semantic entities (DB columns, functions, env\nvars, dependencies) and AI agents. Also carries the derived decision\nstate: `status` (`active` / `reverted` / `reopened`) and\n`superseded_by` (id of a later supersede overriding this change, or\n\"\"). If no history exists for the entity, returns `{\"error\": \"...\"}`\nwith protocol-level `isError: false`.",
+      "description": "Most recent change to an entity — what changed, when, who, why.\n\nLike `git blame` but for semantic entities (DB columns, functions, env\nvars, dependencies) and AI agents. Also carries the derived decision\nstate in this row's project: `status` (`active` / `reverted` / `reopened`) and\n`superseded_by` (id of a later supersede overriding this change, or\n\"\"). If no history exists for the entity, returns `{\"error\": \"...\"}`\nwith protocol-level `isError: false`.",
       "inputSchema": {
         "properties": {
           "entity_path": {
@@ -556,7 +556,7 @@
     {
       "name": "prior_attempts",
       "title": "Prior attempts on an entity",
-      "description": "Recall prior attempts BEFORE editing an entity.\n\nReturns event rows with source IDs/reasoning and an outcome trail:\nreverted, rejected (standalone reject), reopened (linked supersede), or\nactive. A standalone revert retains its own record. Explicit verdicts\nhave exact confidence; implicit removals use the proximity window.\nExact describes recorded provenance, not correctness. outcome_reasoning\nexplains the verdict; superseded_by and supersede_reasoning link its\nrevision; current_status describes the entity. match_type is exact,\nsubstring or fuzzy, with similarity for fuzzy matches.\n\nDefault rows preserve legacy keys and do not check chain integrity.\nClean no-match is []. Explicit fuzzy fallback can include a note row.\n\noutput_format=\"report-v1\" returns format=\"selvedge.prior-attempts/1\",\nevent-only attempts, query_status (matched/no_match), warnings and\nintegrity (intact/failed/unknown, scope=local_chain_snapshot, reason).\nThe bounded check uses the recall snapshot; it does not prove advice,\nidentity, authenticity or completeness. No-match is not approval. CLI\n--json-report returns the same report. Local, deterministic, no LLM call.",
+      "description": "Recall prior attempts BEFORE editing an entity.\n\nReturns event rows with source IDs/reasoning and an outcome trail:\nreverted, rejected, reopened (linked supersede), or active. Each reject\nor revert is its own row with exact confidence. Which earlier attempt it\nwas about is inferred, never exact, and a reject claims none.\nExact describes recorded provenance, not correctness. outcome_reasoning\nexplains the verdict; superseded_by and supersede_reasoning link its\nrevision; current_status is the entity in that row's project. match_type is exact,\nsubstring or fuzzy, with similarity for fuzzy matches.\n\nDefault rows preserve legacy keys and do not check chain integrity.\nClean no-match is []. Explicit fuzzy fallback can include a note row.\n\noutput_format=\"report-v1\" returns format=\"selvedge.prior-attempts/1\",\nevent-only attempts, query_status (matched/no_match), warnings and\nintegrity (intact/failed/unknown, scope=local_chain_snapshot, reason).\nThe bounded check uses the recall snapshot; it does not prove advice,\nidentity, authenticity or completeness. No-match is not approval. CLI\n--json-report returns the same report. Local, deterministic, no LLM call.",
       "inputSchema": {
         "properties": {
           "entity_path": {
@@ -579,13 +579,13 @@
           },
           "min_confidence": {
             "default": "proximity_high",
-            "description": "Confidence floor. 'proximity_high' (default) returns the high-signal rows: attempts closed by an explicit revert/reject (confidence 'exact' — always clears this floor, including standalone verdicts) plus attempts reverted within the window. Pass 'proximity_low' to also see the noisy tail (still-active changes and far-apart reverts).",
+            "description": "Confidence floor. 'proximity_high' (default) returns the high-signal rows: every recorded reject/revert as its own row (confidence 'exact') plus attempts inferred as reverted within the window. Pass 'proximity_low' to also see the noisy tail (still-active changes, far-apart or ambiguous reverts).",
             "title": "Min Confidence",
             "type": "string"
           },
           "window_minutes": {
             "default": 10080,
-            "description": "Proximity window in minutes for the add->remove revert heuristic — the tiebreaker for IMPLICIT removal types only. An attempt removed within this many minutes is 'proximity_high'; beyond it, 'proximity_low'. Attempts closed by an explicit revert/reject are 'exact' regardless of the window. Default 10080 (7 days).",
+            "description": "Window in minutes for inferring that a removal or revert closed an attempt: 'proximity_high' inside it, 'proximity_low' beyond it. A reject never closes an attempt. Default 10080 (7 days).",
             "maximum": 10080,
             "minimum": 1,
             "title": "Window Minutes",

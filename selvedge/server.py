@@ -635,7 +635,7 @@ def blame(
 
     Like `git blame` but for semantic entities (DB columns, functions, env
     vars, dependencies) and AI agents. Also carries the derived decision
-    state: `status` (`active` / `reverted` / `reopened`) and
+    state in this row's project: `status` (`active` / `reverted` / `reopened`) and
     `superseded_by` (id of a later supersede overriding this change, or
     ""). If no history exists for the entity, returns `{"error": "..."}`
     with protocol-level `isError: false`.
@@ -819,11 +819,11 @@ def prior_attempts(
             default="proximity_high",
             description=(
                 "Confidence floor. 'proximity_high' (default) returns the "
-                "high-signal rows: attempts closed by an explicit revert/"
-                "reject (confidence 'exact' — always clears this floor, "
-                "including standalone verdicts) plus attempts reverted "
-                "within the window. Pass 'proximity_low' to also see the "
-                "noisy tail (still-active changes and far-apart reverts)."
+                "high-signal rows: every recorded reject/revert as its own "
+                "row (confidence 'exact') plus attempts inferred as "
+                "reverted within the window. Pass 'proximity_low' to also "
+                "see the noisy tail (still-active changes, far-apart or "
+                "ambiguous reverts)."
             ),
         ),
     ] = "proximity_high",
@@ -834,12 +834,10 @@ def prior_attempts(
             ge=1,
             le=_MAX_WINDOW_MINUTES,
             description=(
-                "Proximity window in minutes for the add->remove revert "
-                "heuristic — the tiebreaker for IMPLICIT removal types only. "
-                "An attempt removed within this many minutes is "
-                "'proximity_high'; beyond it, 'proximity_low'. Attempts "
-                "closed by an explicit revert/reject are 'exact' regardless "
-                "of the window. Default 10080 (7 days)."
+                "Window in minutes for inferring that a removal or revert "
+                "closed an attempt: 'proximity_high' inside it, "
+                "'proximity_low' beyond it. A reject never closes an "
+                "attempt. Default 10080 (7 days)."
             ),
         ),
     ] = 10080,
@@ -854,12 +852,12 @@ def prior_attempts(
     """Recall prior attempts BEFORE editing an entity.
 
     Returns event rows with source IDs/reasoning and an outcome trail:
-    reverted, rejected (standalone reject), reopened (linked supersede), or
-    active. A standalone revert retains its own record. Explicit verdicts
-    have exact confidence; implicit removals use the proximity window.
+    reverted, rejected, reopened (linked supersede), or active. Each reject
+    or revert is its own row with exact confidence. Which earlier attempt it
+    was about is inferred, never exact, and a reject claims none.
     Exact describes recorded provenance, not correctness. outcome_reasoning
     explains the verdict; superseded_by and supersede_reasoning link its
-    revision; current_status describes the entity. match_type is exact,
+    revision; current_status is the entity in that row's project. match_type is exact,
     substring or fuzzy, with similarity for fuzzy matches.
 
     Default rows preserve legacy keys and do not check chain integrity.

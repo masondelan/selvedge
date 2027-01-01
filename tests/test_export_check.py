@@ -253,6 +253,26 @@ def test_filters_match_normal_export(store, tmp_path):
     assert result.output == ""
 
 
+def test_check_reads_a_store_older_than_supersede(store, tmp_path):
+    """It never migrates, so the columns added since may not be there."""
+    store.log_event(ChangeEvent(
+        entity_path="users.token", change_type="revert",
+        timestamp="2026-02-01T00:00:00Z", reasoning="Backed out.",
+    ))
+    target = tmp_path / "DECISIONS.md"
+    export = CliRunner().invoke(cli, ["export", "--format", "markdown", "-o", str(target)])
+    assert export.exit_code == 0, export.output
+    with store._session() as conn:
+        newer = {"supersedes", "constraint", "stale_when"}
+        columns = [r["name"] for r in conn.execute("PRAGMA table_info(events)")]
+        kept = ", ".join(c for c in columns if c not in newer)
+        conn.execute(f"CREATE TABLE old_events AS SELECT {kept} FROM events")
+        conn.execute("DROP TABLE events")
+        conn.execute("ALTER TABLE old_events RENAME TO events")
+    result = _check(target)
+    assert result.exit_code == 0, result.output
+
+
 def test_normal_export_keeps_background_controls(store, monkeypatch):
     calls = _background_spies(monkeypatch)
     result = CliRunner().invoke(cli, ["export", "--format", "json"])

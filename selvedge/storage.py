@@ -8,18 +8,45 @@ import re
 import sqlite3
 import time
 import uuid
-from bisect import bisect_left, bisect_right
-from collections.abc import Callable, Iterable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TypeVar
 
 from . import chain
+from .attribution import (
+    EXPLICIT_VERDICT_CHANGE_TYPES as _EXPLICIT_VERDICT_CHANGE_TYPES,
+)
+from .attribution import (
+    REMOVAL_CHANGE_TYPES as _REMOVAL_CHANGE_TYPES,
+)
+from .attribution import (
+    WRITE_SEQ,
+    Standing,
+    add_unnamed,
+    closed_attempt,
+    closers_of,
+    dotted_parents,
+    entity_standing,
+    explicit_reopeners,
+    find_reopeners,
+    matches_dotted_entity_query,
+    place_undated,
+    possible_closers,
+    project_of,
+    split_streams,
+    standing_of,
+    written_after,
+)
 from .expires_when import evaluate_expires_when
 from .migrations import apply_migrations
 from .models import ChangeEvent
 from .timeutil import normalize_timestamp, resolve_revisit_due, utc_now_iso
+from .timeutil import parse_stored as _parse_iso
+from .timeutil import past_time as _past_time
+from .timeutil import readable_time as _readable_time
 
 logger = logging.getLogger(__name__)
 
@@ -223,63 +250,6 @@ def canonicalize_entity_path(entity_path: str) -> str:
     return canonical or trimmed
 
 
-# SQLite's built-in LIKE folds ASCII letters only. Match the read-side
-# exact equality OR escaped dotted-prefix predicate for import conflict
-# checks; do not change stored case or explicitly linked target eligibility.
-_SQLITE_LIKE_ASCII_FOLD = str.maketrans(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
-)
-
-
-def matches_dotted_entity_query(entity_path: str, query_path: str) -> bool:
-    """Match the storage's binary equality or escaped dotted-prefix LIKE.
-
-    Inputs are canonical paths; punctuation is literal, just as in _escape_like.
-    LIKE also stops at an embedded NUL, unlike SQL binary equality.
-    """
-    if entity_path == query_path:
-        return True
-    candidate = entity_path.split("\0", 1)[0].translate(_SQLITE_LIKE_ASCII_FOLD)
-    prefix = query_path.split("\0", 1)[0].translate(_SQLITE_LIKE_ASCII_FOLD)
-    if "\0" in query_path:
-        return candidate == prefix
-    return candidate.startswith(prefix + ".")
-
-
-def _parse_iso(ts: str) -> datetime:
-    """Parse a stored canonical UTC timestamp into an aware ``datetime``.
-
-    Stored timestamps always carry the ``Z`` suffix (see ``timeutil``), so
-    this is the inverse used for proximity-window math in
-    :meth:`SelvedgeStorage.get_prior_attempts`.
-    """
-    s = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
-    dt = datetime.fromisoformat(s)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
-
-
-# Change types that represent the removal/teardown of an entity. An "attempt"
-# (any non-removal event) is inferred as *reverted* when one of these follows
-# it on the same path — the v0.3.7 add->remove proximity heuristic. The
-# explicit ``revert`` type (v0.3.9.1, pulled forward from the v0.3.11 plan
-# for the git-history importer) is a removal by definition. ``reject``
-# (v0.3.11) counts too: the standing verdict on a rejected path is negative,
-# a later supersede can re-open it, and the digest names it as a dead path —
-# but in ``get_prior_attempts`` an explicit reject/revert that closes no
-# earlier attempt surfaces as its OWN row (the verdict IS the record).
-# Implicit removal types only fold into the attempt they close.
-_REMOVAL_CHANGE_TYPES: frozenset[str] = frozenset(
-    {"remove", "delete", "index_remove", "revert", "reject"}
-)
-
-# The explicit-verdict subset: change types whose presence states the outcome
-# outright rather than implying it. An attempt closed by one of these reports
-# ``confidence: "exact"`` in ``get_prior_attempts`` (v0.3.11) — the v0.3.7
-# add->remove proximity window is only a tiebreaker for the implicit types.
-_EXPLICIT_VERDICT_CHANGE_TYPES: frozenset[str] = frozenset({"revert", "reject"})
-
 # Words too generic to count toward a stale_when keyword match. Only tokens of
 # 4+ characters are considered at all, so the list only needs 4+ char glue
 # words. Deliberately small — precision comes from requiring MULTIPLE
@@ -340,91 +310,232 @@ def _paths_related(a: str, b: str) -> bool:
     return a.startswith(b + ".") or b.startswith(a + ".")
 
 
-def _derive_path_status(events: list[dict]) -> str:
-    """Derive the current decision status for one entity path.
+# A run of canonical stored timestamps, checked in one pass. Feb 29 is left out
+# on purpose: it is rare, and the slower path parses it properly.
+_CANONICAL_RUN = re.compile(
+    r"(?:(?!0000)\d{4}-"
+    r"(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\d|3[01])"
+    r"|(?:0[469]|11)-(?:0[1-9]|[12]\d|30)|02-(?:0[1-9]|1\d|2[0-8]))"
+    r"T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{6}Z)*",
+    re.ASCII,
+)
 
-    ``events`` is the path's full timeline, oldest first. The latest event
-    wins:
+# The same question for one row in SQL: a date that cannot be compared as text.
+_ODD_DATE = (
+    "(timestamp NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T"
+    "[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z' "
+    "OR substr(timestamp, 12, 2) > '23' OR timestamp < '0001' "
+    "OR date(substr(timestamp, 1, 10)) IS NOT substr(timestamp, 1, 10))"
+)
 
-      - a removal (``remove`` / ``delete`` / ``index_remove`` / ``revert`` /
-        ``reject``) → ``"reverted"``
-      - a ``supersede`` → ``"reopened"`` (the prior revert no longer stands)
-      - anything else → ``"active"``
-      - no events at all → ``"no_history"``
 
-    Pure derivation over the append-only log — no stored state, so the
-    status can never drift from the events that imply it.
+def _dicts(cursor: sqlite3.Cursor) -> list[dict]:
+    """Every row as a dict. A third faster than ``dict(row)`` on long histories."""
+    names = [column[0] for column in cursor.description]
+    return [dict(zip(names, row, strict=True)) for row in cursor]
+
+
+def _timeline(events: list[dict], now: str = "") -> list[dict]:
+    """Events oldest first, ready for the attribution rules.
+
+    They arrive ordered by (timestamp text, write order), which is already
+    chronological when every timestamp is canonical and past. Otherwise each is
+    read for itself: readable past dates order by time, and the rest are placed
+    by write order.
     """
-    if not events:
-        return "no_history"
-    latest = events[-1]
-    if latest["change_type"] in _REMOVAL_CHANGE_TYPES:
-        return "reverted"
-    if latest["change_type"] == "supersede":
-        return "reopened"
-    return "active"
+    stamps = [e["timestamp"] for e in events]
+    now = now or utc_now_iso()
+    if {*map(type, stamps)} <= {str} and {*map(len, stamps)} <= {27} and (
+        not stamps or (stamps[-1] <= now and _CANONICAL_RUN.fullmatch("".join(stamps)))
+    ):
+        return events
+    now_dt = _parse_iso(now)
+    dated: list[tuple[datetime, int, dict]] = []
+    undated: list[dict] = []
+    for event in events:
+        when = _past_time(event["timestamp"], now_dt)
+        if when is None:
+            undated.append(event)
+        else:
+            dated.append((when, event.get(WRITE_SEQ) or 0, event))
+    dated.sort(key=lambda d: d[:2])
+    return place_undated([e for _, _, e in dated], undated)
 
 
-def _idless_supersede_target_id(
-    removals_on_path: Iterable[dict],
-    supersede_timestamp: str,
-) -> str:
-    """The single removal an id-less supersede re-opens, or ``""``.
+def _needs_ordering(conn: sqlite3.Connection, entity_path: str, now: str) -> bool:
+    """True if sorting this path's dates as text may not put it in order."""
+    return (
+        conn.execute(
+            f"SELECT 1 FROM events WHERE entity_path = ? AND (timestamp > ? OR {_ODD_DATE}) LIMIT 1",
+            (entity_path, now),
+        ).fetchone()
+        is not None
+    )
 
-    Same rule as :meth:`SelvedgeStorage.log_supersede` and
-    :meth:`SelvedgeStorage.get_prior_attempts` (issue #30): an id-less
-    supersede re-opens at most the most recent removal on that path at or
-    before its write time. ``removals_on_path`` must be timestamp-ascending
-    so the last qualifying row is the latest. Empty string when nothing
-    precedes the supersede — a dangling re-open marker flips nothing.
+
+def _came_after(
+    later: Mapping, later_at: datetime | None, earlier: Mapping, earlier_at: datetime | None
+) -> bool:
+    """Whether one event came after another: by date, or by write order when
+    either date (from ``past_time``) says nothing."""
+    if later_at is None or earlier_at is None:
+        return written_after(later, earlier)
+    return later_at > earlier_at
+
+
+def _changed_since(
+    conn: sqlite3.Connection, decision: Mapping, now: datetime, where: str, params: Sequence
+) -> bool:
+    """True if an event matching ``where`` came after ``decision``.
+
+    Only the decision's own project counts, and never the decision itself.
     """
-    s_ts = _parse_iso(supersede_timestamp)
-    preceding = [
-        rm for rm in removals_on_path if _parse_iso(rm["timestamp"]) <= s_ts
-    ]
-    return preceding[-1]["id"] if preceding else ""
-
-
-def _reopened_event_ids(
-    supersede_events: Iterable[dict],
-    removals: Iterable[dict],
-) -> set[str]:
-    """Ids of events a later supersede re-opens (explicit id or auto-link).
-
-    Conservative precision, matching ``log_supersede`` / issue #30:
-
-    * **Explicit** — ``change_type == "supersede"`` and ``supersedes == E.id``.
-      The id is the source of truth; path is not re-checked here (the
-      writer already constrained the target).
-    * **Auto-link** — an id-less supersede (``supersedes`` empty) re-opens
-      at most the single removal it would have auto-linked: the latest
-      prior removal on the *same* ``entity_path`` among
-      :data:`_REMOVAL_CHANGE_TYPES`. Earlier unrelated siblings on that
-      path stay un-reopened.
-
-    A weaker "any later supersede on the same path" filter is deliberately
-    not used — it over-filters a same-path ``revisit_after`` / ``stale_when``
-    sibling the supersede did not target.
-    """
-    reopened: set[str] = set()
-    removals_by_path: dict[str, list[dict]] = {}
-    for rm in removals:
-        removals_by_path.setdefault(rm["entity_path"], []).append(rm)
-    for path_removals in removals_by_path.values():
-        path_removals.sort(key=lambda e: e["timestamp"])
-
-    for s in supersede_events:
-        target = s.get("supersedes") or ""
-        if target:
-            reopened.add(target)
-            continue
-        linked = _idless_supersede_target_id(
-            removals_by_path.get(s["entity_path"], []),
-            s["timestamp"],
+    when = _past_time(decision["timestamp"], now)
+    searches: list[tuple[str, tuple]] = [("rowid > ?", (decision[WRITE_SEQ],))]
+    if when is not None:
+        # By date first. Only then the rows whose date sorts too early as text.
+        mark = normalize_timestamp(when.isoformat())
+        searches = [
+            ("timestamp > ?", (mark,)),
+            (f"timestamp <= ? AND {_ODD_DATE}", (mark,)),
+        ]
+    return any(
+        _came_after({WRITE_SEQ: seq}, _past_time(stamp, now), decision, when)
+        for since, marks in searches
+        for seq, stamp in conn.execute(
+            f"SELECT rowid, timestamp FROM events WHERE {where} "
+            f"AND id != ? AND COALESCE(project, '') = ? AND {since}",
+            (*params, decision["id"], project_of(decision), *marks),
         )
-        if linked:
-            reopened.add(linked)
-    return reopened
+    )
+
+
+# How close a removal must be to an attempt to be reported as closing it.
+_DEFAULT_WINDOW = timedelta(minutes=10080)
+
+
+def _within_window(attempt: dict, closing: dict, window: timedelta) -> bool:
+    try:
+        gap = _parse_iso(closing["timestamp"]) - _parse_iso(attempt["timestamp"])
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False  # an unreadable time is never strong evidence
+    return timedelta(0) <= gap <= window  # nor is a closer dated before the attempt
+
+
+def _require_event_id(value: object) -> None:
+    """Refuse an id that is not text. ``0`` and ``False`` are not "no id"."""
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"supersedes must be an event id string, not {value!r}")
+
+
+def _names(marker: dict, verdict: dict, reopeners: dict[str, dict]) -> bool:
+    """True when ``marker`` is a supersede about ``verdict``."""
+    return marker["change_type"] == "supersede" and (
+        marker["supersedes"] == verdict["id"] or reopeners.get(verdict["id"]) is marker
+    )
+
+
+def _path_timeline(conn: sqlite3.Connection, entity_path: str) -> list[dict]:
+    """One exact path's events, ordered by the attribution rules."""
+    return _timeline(
+        _dicts(conn.execute(
+            f"SELECT rowid AS {WRITE_SEQ}, * FROM events WHERE entity_path = ? "
+            "ORDER BY timestamp ASC, rowid ASC",
+            (entity_path,),
+        ))
+    )
+
+
+# What the rules and the recall rows read off a supersede.
+_LINK_COLUMNS = "id, timestamp, entity_path, change_type, project, supersedes, reasoning"
+
+
+def _entity_rows(
+    conn: sqlite3.Connection, entity_path: str, *, by_path: bool = True
+) -> list[dict]:
+    """Events on an entity and its dotted children, oldest first (within a path)."""
+    return _dicts(conn.execute(
+        f"SELECT rowid AS {WRITE_SEQ}, * FROM events "
+        "WHERE entity_path = ? OR entity_path LIKE ? ESCAPE '\\' "
+        f"ORDER BY {'entity_path ASC, ' if by_path else ''}timestamp ASC, rowid ASC",
+        (entity_path, f"{_escape_like(entity_path)}.%"),
+    ))
+
+
+def _known_targets(conn: sqlite3.Connection, rows: Sequence[dict]) -> dict[str, dict]:
+    """``rows`` by id, plus any stored event their supersedes name elsewhere.
+
+    With those at hand, a link to another entity can be told apart from one
+    whose target was pruned.
+    """
+    by_id = {r["id"]: r for r in rows if r["id"]}
+    for row in rows:
+        if row["change_type"] != "supersede":
+            continue
+        named = row["supersedes"]
+        if named and named not in by_id:
+            target = conn.execute(
+                "SELECT id, entity_path, project, change_type FROM events WHERE id = ?", (named,)
+            ).fetchone()
+            if target is not None:
+                by_id[named] = dict(target)
+    return by_id
+
+
+def _parent_links(
+    conn: sqlite3.Connection, entity_path: str, *, family: bool = False
+) -> list[dict]:
+    """Supersedes stored on a dotted parent of ``entity_path``.
+
+    One on ``users`` may name a verdict on ``users.email``. With ``family`` the
+    caller also read the entity's children, whose parents include the entity
+    itself under another case: ``USERS`` covers ``users.email`` too. Kept apart
+    from the main read: joined with OR, SQLite scans the whole table. The unary
+    plus keeps it on the path index instead of walking every supersede stored.
+    """
+    parents = dotted_parents(entity_path) + ([entity_path] if family else [])
+    if not parents:
+        return []
+    return _dicts(conn.execute(
+        f"SELECT rowid AS {WRITE_SEQ}, {_LINK_COLUMNS} FROM events "
+        f"WHERE entity_path COLLATE NOCASE IN ({','.join('?' for _ in parents)}) "
+        "AND entity_path != ? AND +change_type = 'supersede'",
+        (*parents, entity_path),
+    ))
+
+
+def standing_by_path(
+    conn: sqlite3.Connection, paths: Iterable[str], project: str = ""
+) -> dict[str, Standing]:
+    """Each exact entity's standing, from its whole history.
+
+    For renderers that were handed a filtered list of events: a status worked
+    out from a subset can miss the verdict, or the supersede, that decides it.
+    Reads the store once, whatever its age: before ``supersedes`` was a column
+    there was nothing to look up.
+    """
+    known = {row["name"] for row in conn.execute("PRAGMA table_info(events)")}
+    columns = ", ".join(c for c in _LINK_COLUMNS.split(", ") if c in known)
+    trails: dict[str, list[dict]] = {}
+    supersedes: list[dict] = []
+    by_id: dict[str, dict] = {}
+    for event in _dicts(conn.execute(
+        f"SELECT rowid AS {WRITE_SEQ}, {columns} FROM events ORDER BY timestamp ASC, rowid ASC"
+    )):
+        trails.setdefault(event["entity_path"], []).append(event)
+        by_id[event["id"]] = event
+        if event["change_type"] == "supersede":
+            supersedes.append(event)
+    explicit = explicit_reopeners(supersedes, by_id)
+    standing: dict[str, Standing] = {}
+    now = utc_now_iso()
+    for path in paths:
+        timeline = _timeline(trails[path], now)
+        reopeners = add_unnamed(timeline, explicit)
+        if project:
+            timeline = [e for e in timeline if project_of(e) == project]
+        standing[path] = entity_standing(path, timeline, reopeners, by_id)
+    return standing
 
 
 def _trail_phase(change_type: str) -> str:
@@ -502,11 +613,14 @@ def _coalesce_event_nullables(row: dict) -> dict:
     which is the point of having a chokepoint. Malformed JSON degrades to
     ``{}`` rather than raising: a read path must not fail on one bad row.
     """
+    row.pop(WRITE_SEQ, None)  # internal ordering key, never part of the read shape
     for col in ("revisit_after", "expires_when", "supersedes", "constraint", "stale_when"):
         if row.get(col) is None:
             row[col] = ""
     md = row.get("metadata")
-    if isinstance(md, str):
+    if md == "{}":  # almost every row; skip the parser
+        row["metadata"] = {}
+    elif isinstance(md, str):
         try:
             row["metadata"] = json.loads(md) if md else {}
         except json.JSONDecodeError:
@@ -665,7 +779,9 @@ class SelvedgeStorage:
             raise
 
     @contextmanager
-    def _session(self, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    def _session(
+        self, immediate: bool = False, *, snapshot: bool = False
+    ) -> Iterator[sqlite3.Connection]:
         """
         Context manager that yields a connection and guarantees
         ``commit-on-success / rollback-on-error / always-close``.
@@ -684,6 +800,11 @@ class SelvedgeStorage:
         :mod:`selvedge.migrations`; a busy ``BEGIN IMMEDIATE`` raises the
         usual locked/busy error, which :func:`_retry_on_locked` and the
         ``busy_timeout`` PRAGMA already handle.
+
+        ``snapshot=True`` is for a read that needs more than one query to reach
+        its answer. All of them then see the same committed state. Without it a
+        write landing in between could show a rejection as re-opened and miss
+        the one that replaced it. It takes no write lock.
         """
         if immediate:
             self._require_writable()
@@ -692,7 +813,7 @@ class SelvedgeStorage:
             return
         conn = self._connect()
         try:
-            if self._read_only:
+            if self._read_only or snapshot:
                 conn.execute("BEGIN")
             if immediate:
                 conn.execute("BEGIN IMMEDIATE")
@@ -843,6 +964,56 @@ class SelvedgeStorage:
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     """
 
+    @staticmethod
+    def _link_target(
+        conn: sqlite3.Connection, batch: Mapping[str, ChangeEvent], event_id: str
+    ) -> tuple[str | None, str, str]:
+        """(path, project, id it supersedes) for an event being written or stored."""
+        if (inside := batch.get(event_id)) is not None:
+            return inside.entity_path, inside.project, inside.supersedes
+        row = conn.execute(
+            "SELECT entity_path, project, supersedes FROM events WHERE id = ?", (event_id,)
+        ).fetchone()
+        if row is None:
+            return None, "", ""
+        return row["entity_path"], row["project"] or "", row["supersedes"] or ""
+
+    @staticmethod
+    def _check_supersede_links(
+        conn: sqlite3.Connection, events: Sequence[ChangeEvent]
+    ) -> None:
+        """Refuse a ``supersedes`` link that cannot be true.
+
+        Runs inside the write transaction of both insert paths, so no caller
+        can store a link the others would refuse.
+        """
+        batch = {e.id: e for e in events}
+        for event in events:
+            _require_event_id(event.supersedes)
+            if not event.supersedes:
+                continue
+            link = f"supersedes id {event.supersedes!r}"
+            if event.change_type != "supersede":
+                raise ValueError(f"{link} is only valid with change_type 'supersede'")
+            path, project, following = SelvedgeStorage._link_target(conn, batch, event.supersedes)
+            if path is None:
+                raise ValueError(f"{link} does not match any recorded event")
+            # Only a supersede names anything, so this rarely takes a step. It
+            # reads stored links too: an old store can hold half of a loop.
+            seen, step = set[str](), event.supersedes
+            while step and step not in seen:
+                if step == event.id:
+                    raise ValueError(f"{link} leads back to the event itself")
+                seen.add(step)
+                step = following
+                _, _, following = SelvedgeStorage._link_target(conn, batch, step)
+            if not matches_dotted_entity_query(path, event.entity_path):
+                raise ValueError(f"{link} is on entity {path!r}, not {event.entity_path!r}")
+            if project != event.project:
+                raise ValueError(
+                    f"{link} has project {project!r}, not {event.project!r}"
+                )
+
     @_retry_on_locked
     def log_event(self, event: ChangeEvent) -> ChangeEvent:
         """Persist a ChangeEvent and return it (with id/timestamp set).
@@ -855,6 +1026,7 @@ class SelvedgeStorage:
         self._require_writable()
         self._normalize_for_storage(event)
         with self._session(immediate=True) as conn:
+            self._check_supersede_links(conn, [event])
             conn.execute(self._INSERT_SQL, self._event_row(event))
             chain.append_event_records(conn, [event])
         return event
@@ -877,7 +1049,12 @@ class SelvedgeStorage:
         events = list(events)
         if not events:
             return events
-        rows = [self._event_row(self._normalize_for_storage(e)) for e in events]
+        # Stored oldest first whatever order the caller used (trace exports are
+        # newest first), so write order agrees with the dates inside a batch.
+        stored = sorted(
+            (self._normalize_for_storage(e) for e in events), key=lambda e: e.timestamp
+        )
+        rows = [self._event_row(e) for e in stored]
         disjoint = {canonicalize_entity_path(path) for path in require_disjoint_paths}
         with self._session(immediate=True) as conn:
             if disjoint:
@@ -891,8 +1068,9 @@ class SelvedgeStorage:
                         for path in disjoint
                     ):
                         raise ValueError("receiver already contains history overlapping an explicit imported decision")
+            self._check_supersede_links(conn, stored)
             conn.executemany(self._INSERT_SQL, rows)
-            chain.append_event_records(conn, events)
+            chain.append_event_records(conn, stored)
         return events
 
     @_retry_on_locked
@@ -930,10 +1108,15 @@ class SelvedgeStorage:
             (``remove`` / ``delete`` / ``index_remove`` / ``revert`` /
             ``reject`` — the full :data:`_REMOVAL_CHANGE_TYPES` set, so an
             id-less supersede after a standalone rejection re-opens the
-            rejection, not an older remove) on the path. If the path has no
-            removal to re-open, ``ValueError`` — superseding nothing is
-            almost always a mis-targeted entity path, and an explicit error
-            beats a dangling re-open marker.
+            rejection, not an older remove) on the path, in the same
+            ``project``. If there is none, ``ValueError`` — superseding
+            nothing is almost always a mis-targeted entity path, and an
+            explicit error beats a dangling re-open marker.
+            Repeating the call re-opens the same verdict again, unless an
+            older one still stands: then ``ValueError`` names its id.
+          - ``project`` empty — the event takes the target's label. Without
+            an id that needs every matching event to share one label;
+            otherwise ``ValueError`` names the id to pass.
 
         The stored event inherits the superseded event's ``entity_type`` so
         the trail stays coherent. Returns the stored :class:`ChangeEvent`.
@@ -946,55 +1129,128 @@ class SelvedgeStorage:
         """
         self._require_writable()
         canonical = canonicalize_entity_path(entity_path)
-        prefix = f"{_escape_like(canonical)}.%"
-        with self._session() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, entity_path, entity_type, change_type FROM events
-                WHERE entity_path = ? OR entity_path LIKE ? ESCAPE '\\'
-                ORDER BY timestamp DESC
-                """,
-                (canonical, prefix),
-            ).fetchall()
+        # Choosing the verdict and writing the link share one write lock, so a
+        # rejection logged in between cannot be skipped.
+        with self._session(immediate=True) as conn:
+            target = self._supersede_target(conn, canonical, supersedes, project)
+            event = ChangeEvent(
+                entity_path=canonical,
+                change_type="supersede",
+                entity_type=target["entity_type"],
+                diff=diff,
+                reasoning=reasoning,
+                agent=agent,
+                session_id=session_id,
+                git_commit=git_commit,
+                project=project_of(target),
+                changeset_id=changeset_id,
+                supersedes=target["id"],
+                revisit_after=revisit_after,
+                expires_when=expires_when,
+                constraint=constraint,
+                stale_when=stale_when,
+            )
+            self._normalize_for_storage(event)
+            conn.execute(self._INSERT_SQL, self._event_row(event))
+            chain.append_event_records(conn, [event])
+        return event
 
+    @staticmethod
+    def _supersede_target(
+        conn: sqlite3.Connection, canonical: str, supersedes: str, project: str
+    ) -> dict:
+        """Pick the event a supersede is about, or raise saying what to pass."""
+        _require_event_id(supersedes)
+        on_entity = "(entity_path = ? OR entity_path LIKE ? ESCAPE '\\')"
+        entity = (canonical, f"{_escape_like(canonical)}.%")
+        columns = f"rowid AS {WRITE_SEQ}, entity_type, {_LINK_COLUMNS}"
         if supersedes:
-            target = next((r for r in rows if r["id"] == supersedes), None)
-            if target is None:
+            row = conn.execute(
+                f"SELECT {columns} FROM events WHERE id = ? AND {on_entity}",
+                (supersedes, *entity),
+            ).fetchone()
+            if row is None:
                 raise ValueError(
                     f"supersedes id {supersedes!r} does not match any event "
                     f"on entity {canonical!r}"
                 )
-        else:
-            target = next(
-                (r for r in rows if r["change_type"] in _REMOVAL_CHANGE_TYPES),
-                None,
-            )
-            if target is None:
+            target = dict(row)
+            owner = project_of(target)
+            if project and project != owner:
                 raise ValueError(
-                    f"no reverted decision to supersede on {canonical!r} — "
-                    "no removal event (remove/delete/index_remove/revert/"
-                    "reject) found; pass an explicit event id if you mean "
-                    "to override a non-removal event"
+                    f"supersedes id {supersedes!r} belongs to project {owner!r}, not {project!r}"
+                    if owner
+                    else f"supersedes id {supersedes!r} has no project label; "
+                    "leave project empty to re-open it"
                 )
+            return target
 
-        event = ChangeEvent(
-            entity_path=canonical,
-            change_type="supersede",
-            entity_type=target["entity_type"],
-            diff=diff,
-            reasoning=reasoning,
-            agent=agent,
-            session_id=session_id,
-            git_commit=git_commit,
-            project=project,
-            changeset_id=changeset_id,
-            supersedes=target["id"],
-            revisit_after=revisit_after,
-            expires_when=expires_when,
-            constraint=constraint,
-            stale_when=stale_when,
+        kinds = sorted({*_REMOVAL_CHANGE_TYPES, "supersede"})
+        decisions = _timeline(
+            _dicts(conn.execute(
+                f"SELECT {columns} FROM events WHERE {on_entity} "
+                f"AND change_type IN ({','.join('?' for _ in kinds)}) "
+                "ORDER BY timestamp ASC, rowid ASC",
+                (*entity, *kinds),
+            ))
         )
-        return self.log_event(event)
+        removals = [e for e in reversed(decisions) if e["change_type"] != "supersede"]
+        if not removals:
+            raise ValueError(
+                f"no reverted decision to supersede on {canonical!r} — "
+                "no removal event (remove/delete/index_remove/revert/"
+                "reject) found; pass an explicit event id if you mean "
+                "to override a non-removal event"
+            )
+        latest = removals[0]
+        owner = project_of(latest)
+        if not project and conn.execute(
+            f"SELECT 1 FROM events WHERE {on_entity} AND COALESCE(project, '') != ? LIMIT 1",
+            (*entity, owner),
+        ).fetchone():
+            raise ValueError(
+                f"{canonical!r} has history from more than one project label. Pass "
+                f"project, or supersedes={latest['id']!r} for the latest verdict "
+                f"({f'project {owner!r}' if owner else 'no project label'})"
+            )
+        wanted = project or owner
+        removals = [r for r in removals if project_of(r) == wanted]
+        now = datetime.now(timezone.utc)
+        undated = next((r for r in removals if _past_time(r["timestamp"], now) is None), None)
+        if undated is not None:
+            raise ValueError(
+                f"{canonical!r} has a verdict dated {undated['timestamp']}, which is not "
+                "a past date, so the latest one is unclear. Pass "
+                f"supersedes={undated['id']!r} to re-open that one"
+            )
+        if not removals:
+            raise ValueError(
+                f"no verdict to supersede on {canonical!r} in project {project!r}. "
+                + (
+                    f"The latest one belongs to project {owner!r}"
+                    if owner
+                    else f"The latest one has no project label; leave project empty "
+                    f"and pass supersedes={latest['id']!r} to re-open it"
+                )
+            )
+        links = _parent_links(conn, canonical, family=True)
+        if removals[0]["id"] in find_reopeners(decisions, _known_targets(conn, decisions), links):
+            # Repeating the call is harmless while nothing else stands. Once an
+            # earlier verdict does, sliding onto it would re-open something
+            # nobody named.
+            family = _timeline(_entity_rows(conn, canonical, by_path=False))
+            by_id = _known_targets(conn, family)
+            own = [e for e in family if project_of(e) == wanted]
+            standing = entity_standing(
+                canonical, own, find_reopeners(family, by_id, links), by_id
+            )
+            if standing.status == "reverted" and standing.event is not None:
+                raise ValueError(
+                    f"the latest verdict on {canonical!r} is already re-opened, and an "
+                    f"earlier one still stands. Pass supersedes={standing.event['id']!r} "
+                    "if you mean that one"
+                )
+        return removals[0]
 
     @_retry_on_locked
     def log_rename(
@@ -1447,29 +1703,34 @@ class SelvedgeStorage:
         """
         canonical = canonicalize_entity_path(entity_path)
         prefix_pattern = f"{_escape_like(canonical)}.%"
-        with self._session() as conn:
+        with self._session(snapshot=True) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM events
                 WHERE entity_path = ? OR entity_path LIKE ? ESCAPE '\\'
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, rowid DESC
                 LIMIT ?
                 """,
                 (canonical, prefix_pattern, limit),
             ).fetchall()
             results = [_coalesce_event_nullables(dict(r)) for r in rows]
-            ids = [r["id"] for r in results]
-            superseded: dict[str, str] = {}
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                for link in conn.execute(
-                    f"SELECT id, supersedes FROM events "
-                    f"WHERE supersedes IN ({placeholders})",
-                    ids,
-                ).fetchall():
-                    superseded[link["supersedes"]] = link["id"]
+            by_id = {r["id"]: r for r in results}
+            superseded: dict[str, dict] = {}
+            if by_id:
+                placeholders = ",".join("?" for _ in by_id)
+                superseded = explicit_reopeners(
+                    (
+                        dict(r)
+                        for r in conn.execute(
+                            f"SELECT rowid AS {WRITE_SEQ}, id, entity_path, change_type, "
+                            f"supersedes, project FROM events WHERE supersedes IN ({placeholders})",
+                            list(by_id),
+                        )
+                    ),
+                    by_id,
+                )
         for r in results:
-            r["superseded_by"] = superseded.get(r["id"], "")
+            r["superseded_by"] = superseded[r["id"]]["id"] if r["id"] in superseded else ""
         return results
 
     def get_blame(self, entity_path: str) -> dict | None:
@@ -1482,16 +1743,18 @@ class SelvedgeStorage:
         two must not disagree about what an entity is.
         """
         canonical = canonicalize_entity_path(entity_path)
-        with self._session() as conn:
+        with self._session(snapshot=True) as conn:
             row = conn.execute(
                 """
                 SELECT * FROM events
                 WHERE entity_path = ?
-                ORDER BY timestamp DESC
+                ORDER BY timestamp DESC, rowid DESC
                 LIMIT 1
                 """,
                 (canonical,),
             ).fetchone()
+            if row is not None and _needs_ordering(conn, canonical, utc_now_iso()):
+                row = _path_timeline(conn, canonical)[-1]
         return _coalesce_event_nullables(dict(row)) if row else None
 
     def get_history(
@@ -1612,33 +1875,63 @@ class SelvedgeStorage:
             return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
 
     def get_reverted_entities(self, limit: int = 5) -> list[dict]:
-        """Entities whose standing verdict is *reverted*, most recent first.
+        """Entities with a standing negative verdict, most recent first.
 
-        Powers the session-start digest's wedge section. Derived from the
-        append-only log the same way `get_decision_status` derives it — an
-        entity counts as reverted when its latest event is a removal, so a
-        later `supersede` correctly drops it off this list. Include the
-        source event id so review annotations cannot leak between decisions
-        on the same entity path.
+        Powers the session-start digest's wedge section: one row per entity and
+        project, for its most recent verdict that still stands (see
+        :func:`selvedge.attribution.standing_of`). Include the source event id
+        so review annotations cannot leak between decisions on the same path.
         """
         placeholders = ",".join("?" for _ in _REMOVAL_CHANGE_TYPES)
-        with self._session() as conn:
-            rows = conn.execute(
-                f"""
-                SELECT e.id, e.entity_path, e.reasoning, e.timestamp, e.change_type
-                FROM events e
-                JOIN (
-                    SELECT entity_path, MAX(timestamp) AS latest
-                    FROM events GROUP BY entity_path
-                ) last
-                  ON e.entity_path = last.entity_path AND e.timestamp = last.latest
-                WHERE e.change_type IN ({placeholders})
-                ORDER BY e.timestamp DESC
-                LIMIT ?
-                """,
-                (*sorted(_REMOVAL_CHANGE_TYPES), limit),
-            ).fetchall()
-        return [_coalesce_event_nullables(dict(r)) for r in rows]
+        kinds = sorted(_REMOVAL_CHANGE_TYPES)
+        now = utc_now_iso()
+        keys = ("id", "entity_path", "project", "reasoning", "timestamp", "change_type")
+        standing: list[dict] = []
+        settled: set[tuple[str, str]] = set()
+        needs_ordering: dict[str, bool] = {}
+        with self._session(snapshot=True) as conn:
+            reopened = self._reopened_ids(conn)
+            # Newest first off the timestamp index, so this normally stops after
+            # a few rows however long the history is.
+            for row in conn.execute(
+                f"SELECT rowid AS {WRITE_SEQ}, {', '.join(keys)} FROM events "
+                f"WHERE change_type IN ({placeholders}) ORDER BY timestamp DESC, rowid DESC",
+                kinds,
+            ):
+                if 0 < limit <= len(standing) and row["timestamp"] < standing[limit - 1]["timestamp"]:
+                    break
+                path, project = row["entity_path"], row["project"] or ""
+                if (path, project) in settled:
+                    continue
+                if path not in needs_ordering:
+                    needs_ordering[path] = _needs_ordering(conn, path, now)
+                found: dict | None = None
+                if needs_ordering[path]:
+                    timeline = _path_timeline(conn, path)
+                    by_id = _known_targets(conn, timeline)
+                    status, event = standing_of(
+                        split_streams(timeline)[path, project],
+                        find_reopeners(timeline, by_id, _parent_links(conn, path)),
+                        by_id,
+                    )
+                    settled.add((path, project))
+                    found = event if status == "reverted" else None
+                elif row["id"] in reopened:
+                    continue
+                elif row["change_type"] == "reject" or not conn.execute(
+                    "SELECT 1 FROM events WHERE entity_path = ? AND COALESCE(project, '') = ? "
+                    "AND (timestamp > ? OR (timestamp = ? AND rowid > ?)) "
+                    "AND change_type != 'supersede' "
+                    f"AND change_type NOT IN ({placeholders}) LIMIT 1",
+                    (path, project, row["timestamp"], row["timestamp"], row[WRITE_SEQ], *kinds),
+                ).fetchone():
+                    settled.add((path, project))
+                    found = dict(row)
+                if found is not None:
+                    standing.append({k: found[k] for k in keys})
+                    standing.sort(key=lambda e: e["timestamp"], reverse=True)
+        # Zero means none and a negative limit means all, as in SQL.
+        return [_coalesce_event_nullables(e) for e in standing[: limit if limit >= 0 else None]]
 
     def get_session_logged_paths(self, session_id: str) -> set[str]:
         """Entity paths this session already has events for.
@@ -1833,29 +2126,28 @@ class SelvedgeStorage:
           - ``query`` — free-text substring across reasoning / diff /
             entity_path, to find candidate entities by description.
 
-        For each candidate path the timeline is walked oldest-first and every
-        non-removal event (the "attempt") is paired with the next removal
-        event (``remove`` / ``delete`` / ``index_remove`` / ``revert`` /
-        ``reject``) on the same path. A paired attempt reports
+        For each candidate path and project, every non-removal event (the
+        "attempt") is paired with the next ``remove`` / ``delete`` /
+        ``index_remove`` / ``revert``. A paired attempt reports
         ``outcome="reverted"`` — unless a later ``supersede`` event re-opened
         the verdict, in which case it reports ``outcome="reopened"``
-        (v0.3.9.1). An unpaired attempt reports ``outcome="active"``.
+        (v0.3.9.1). An unpaired attempt reports ``outcome="active"``. A
+        ``reject`` is never paired: it names an option that was decided
+        against, and nothing recorded says which earlier change that was.
+        See :mod:`selvedge.attribution` for the rules.
 
-        **Confidence tiers (v0.3.11 classifier upgrade).** An attempt closed
-        by an *explicit* verdict event (``revert`` / ``reject``) reports
-        ``confidence="exact"`` — the outcome is stated, not inferred. The
-        v0.3.7 proximity heuristic is only the tiebreaker for the implicit
-        removal types: ``proximity_high`` when the attempt->removal gap is
-        within ``window_minutes``, else ``proximity_low`` (active attempts
-        are always ``proximity_low``).
+        **Confidence tiers.** ``exact`` means recorded: every ``reject`` and
+        ``revert`` surfaces as its OWN row with ``outcome="rejected"`` or
+        ``"reverted"`` and its own reasoning. This includes imported reverts
+        whose original attempt predates the local store. A supersede re-opens
+        only the verdict it is linked to.
 
-        **Standalone explicit verdicts.** A ``reject`` or ``revert`` event
-        that closes no earlier recorded attempt surfaces as its OWN row
-        with ``outcome="rejected"`` or ``"reverted"`` and
-        ``confidence="exact"``. This includes imported reverts whose
-        original attempt predates the local store. ``outcome_reasoning``
-        is the verdict's own reasoning. A later supersede re-opens only
-        its linked verdict to ``outcome="reopened"``, like a paired verdict.
+        Pairing an attempt with a removal is an inference, so it is never
+        ``exact``. It is ``proximity_high`` when the gap is within
+        ``window_minutes`` and ``proximity_low`` otherwise. It is also
+        ``proximity_low`` when a ``revert`` follows several attempts, or when
+        only one of the two events carries a project label. Active attempts
+        are always ``proximity_low``.
 
         Conservative-recall posture: ``min_confidence="proximity_high"`` (the
         default) returns only the high-confidence "tried then rejected"
@@ -1873,23 +2165,16 @@ class SelvedgeStorage:
         entity-path mode, ``substring`` for description mode; the optional
         semantic layer contributes ``fuzzy`` rows), and ``similarity``
         (``0.0`` unless the row came from a fuzzy match). Together they read
-        as the full trail: tried → reverted → re-opened. Removal events are
-        folded into the attempt they close; an explicit ``reject`` or
-        ``revert`` closing nothing appears as its own verdict row instead.
-        Newest first, capped at ``limit``.
+        as the full trail: tried → reverted → re-opened. Plain removals are
+        folded into the attempt they close. ``current_status`` describes the
+        row's own project. Newest first, capped at ``limit``.
         """
-        with self._session() as conn:
+        with self._session(snapshot=True) as conn:
+            links: list[dict] = []
             if entity_path:
                 canonical = canonicalize_entity_path(entity_path)
-                prefix = f"{_escape_like(canonical)}.%"
-                rows = conn.execute(
-                    """
-                    SELECT * FROM events
-                    WHERE entity_path = ? OR entity_path LIKE ? ESCAPE '\\'
-                    ORDER BY entity_path ASC, timestamp ASC
-                    """,
-                    (canonical, prefix),
-                ).fetchall()
+                events_read = _entity_rows(conn, canonical)
+                links = _parent_links(conn, canonical, family=True)
             elif query:
                 pattern = f"%{_escape_like(query[: self._MAX_QUERY_CHARS])}%"
                 path_rows = conn.execute(
@@ -1905,205 +2190,116 @@ class SelvedgeStorage:
                 if not paths:
                     return []
                 placeholders = ",".join("?" for _ in paths)
-                rows = conn.execute(
-                    f"SELECT * FROM events WHERE entity_path IN ({placeholders}) "
-                    "ORDER BY entity_path ASC, timestamp ASC",
+                events_read = _dicts(conn.execute(
+                    f"SELECT rowid AS {WRITE_SEQ}, * FROM events "
+                    f"WHERE entity_path IN ({placeholders}) "
+                    "ORDER BY entity_path ASC, timestamp ASC, rowid ASC",
                     paths,
-                ).fetchall()
+                ))
+                links = _dicts(conn.execute(
+                    f"SELECT rowid AS {WRITE_SEQ}, {_LINK_COLUMNS} FROM events "
+                    "WHERE change_type = 'supersede'"
+                ))
             else:
                 return []
+            by_id = _known_targets(conn, events_read)
 
         # Group the (already path/time-ordered) rows by entity_path.
         by_path: dict[str, list[dict]] = {}
-        for r in rows:
-            by_path.setdefault(r["entity_path"], []).append(dict(r))
+        for r in events_read:
+            by_path.setdefault(r["entity_path"], []).append(r)
+        now = utc_now_iso()
+        timelines = [_timeline(events, now) for events in by_path.values()]
+        reopeners = find_reopeners([e for t in timelines for e in t], by_id, links)
 
         window = timedelta(minutes=window_minutes)
-        results: list[dict] = []
-        for events in by_path.values():
-            removals = [e for e in events if e["change_type"] in _REMOVAL_CHANGE_TYPES]
-            supersede_events = [e for e in events if e["change_type"] == "supersede"]
-            path_status = _derive_path_status(events)
-
-            # A dense path can otherwise scan every removal for every
-            # attempt (and every id-less supersede). Small paths keep the
-            # original scan to avoid building an index they do not need.
-            # The SQL order is lexical, so legacy mixed-offset/precision
-            # timestamps may not be chronological. Never sort those rows:
-            # the original walk deliberately selects in SQL order.
-            removal_times: list[datetime] | None = None
-            # Conservative cutoff: the work estimate cannot reach 4096
-            # on paths with <=127 rows, keeping ordinary histories on the
-            # legacy scan while indexing genuinely dense timelines.
-            dense = len(removals) * max(1, len(events) - len(removals)) >= 4096
-            if dense:
-                try:
-                    parsed = [_parse_iso(rm["timestamp"]) for rm in removals]
-                    if all(a <= b for a, b in zip(parsed, parsed[1:], strict=False)):
-                        removal_times = parsed
-                except (AttributeError, TypeError, ValueError, OverflowError):
-                    # Preserve the legacy scan's lazy error behavior. An
-                    # invalid tail may never be reached by a first-match
-                    # attempt, so building the index must not raise.
-                    pass
-
-            # Resolve each ID-LESS supersede to the single removal it
-            # re-opens: the most recent removal at its write time — the same
-            # rule log_supersede's auto-link applies (GitHub issue #30: the
-            # old timestamp fallback matched EVERY earlier removal on the
-            # path, so one hand-logged supersede flipped unrelated reverts
-            # to "reopened"). Events are timestamp-ASC within the path, so
-            # the last qualifying removal is the most recent one.
-            idless_targets: dict[str, str] = {}
-            for s in supersede_events:
-                if s["supersedes"]:
-                    continue
-                if removal_times is None:
-                    linked = _idless_supersede_target_id(removals, s["timestamp"])
-                else:
-                    index = bisect_right(removal_times, _parse_iso(s["timestamp"])) - 1
-                    linked = removals[index]["id"] if index >= 0 else ""
-                if linked:
-                    idless_targets[s["id"]] = linked
-
-            # Match next(...) in original order, not the last supersede.
-            # Retain the original scanner for unusual legacy removal IDs:
-            # the old comparison can match an empty or NULL target.
-            first_supersedes: dict[str, dict] | None = None
-            if dense and all(
-                isinstance(rm["id"], str) and rm["id"] for rm in removals
-            ):
-                first_supersedes = {}
-                for s in supersede_events:
-                    for target in (s["supersedes"], idless_targets.get(s["id"])):
-                        if isinstance(target, str) and target:
-                            first_supersedes.setdefault(target, s)
-
-            def _superseding_of(
-                closed: dict,
-                supersede_events: list[dict] = supersede_events,
-                idless_targets: dict[str, str] = idless_targets,
-                first_supersedes: dict[str, dict] | None = first_supersedes,
-            ) -> dict | None:
-                """The supersede that re-opens ``closed``, or None.
-
-                An explicit id-link only re-opens ITS removal; an id-less
-                supersede only re-opens the one removal it resolves to.
-                """
-                if first_supersedes is not None:
-                    return first_supersedes.get(closed["id"])
-                return next(
-                    (
-                        s
-                        for s in supersede_events
-                        if s["supersedes"] == closed["id"]
-                        or idless_targets.get(s["id"]) == closed["id"]
-                    ),
-                    None,
+        found_rows: list[tuple] = []
+        for timeline in timelines:
+            streams = split_streams(timeline)
+            maybe = {
+                id(timeline[i]): closing for i, closing in possible_closers(timeline).items()
+            } if len(streams) > 1 else {}
+            for events in streams.values():
+                path_status, _ = standing_of(events, reopeners, by_id)
+                closers = closers_of(events)
+                shared = Counter(
+                    id(closing) for i, closing in closers.items()
+                    if not _names(events[i], closing, reopeners)
                 )
 
-            closing_ids: set[str] = set()
-            paired: list[tuple[dict, dict | None]] = []
-            for e in events:
-                if e["change_type"] in _REMOVAL_CHANGE_TYPES:
-                    continue  # removals surface via the attempt they close
-                attempt_ts = _parse_iso(e["timestamp"])
-                if removal_times is None:
-                    closing = next(
-                        (
-                            rm
-                            for rm in removals
-                            if _parse_iso(rm["timestamp"]) >= attempt_ts
-                        ),
-                        None,
-                    )
-                else:
-                    index = bisect_left(removal_times, attempt_ts)
-                    closing = removals[index] if index < len(removals) else None
-                if closing is not None:
-                    closing_ids.add(closing["id"])
-                paired.append((e, closing))
-
-            for e, closing in paired:
-                superseding: dict | None = None
-                if closing is None:
-                    outcome, confidence, outcome_reasoning = (
-                        "active",
-                        "proximity_low",
-                        "",
-                    )
-                else:
-                    if closing["change_type"] in _EXPLICIT_VERDICT_CHANGE_TYPES:
-                        # Explicit reject/revert states the outcome outright —
-                        # the high-confidence tier, no window involved.
+                for i, e in enumerate(events):
+                    kind = e["change_type"]
+                    found: dict | None = None
+                    if kind in _EXPLICIT_VERDICT_CHANGE_TYPES:
+                        # Recorded fact about itself, whatever came before it.
+                        found = e
+                        outcome = "rejected" if kind == "reject" else "reverted"
                         confidence = "exact"
+                    elif kind in _REMOVAL_CHANGE_TYPES:
+                        continue  # plain removals surface via what they close
                     else:
-                        gap = _parse_iso(closing["timestamp"]) - _parse_iso(
-                            e["timestamp"]
+                        found = closers.get(i)
+                        if found is not None and _names(e, found, reopeners):
+                            found = None  # a marker cannot be closed by what it re-opened
+                        certain = found is not None
+                        if found is None:
+                            found = maybe.get(id(e))
+                        outcome = "reverted" if found is not None else "active"
+                        ambiguous = (
+                            not certain
+                            or found is None
+                            or (found["change_type"] == "revert" and shared[id(found)] > 1)
                         )
                         confidence = (
-                            "proximity_high" if gap <= window else "proximity_low"
+                            "proximity_high"
+                            if not ambiguous
+                            and found is not None
+                            and _within_window(e, found, window)
+                            else "proximity_low"
                         )
-                    outcome = "reverted"
-                    outcome_reasoning = closing["reasoning"]
-                    superseding = _superseding_of(closing)
-                    if superseding is not None:
-                        outcome = "reopened"
-                results.append(
-                    self._annotate_attempt(
-                        e,
-                        outcome=outcome,
-                        confidence=confidence,
-                        outcome_reasoning=outcome_reasoning,
-                        superseding=superseding,
-                        path_status=path_status,
-                        match_type="exact" if entity_path else "substring",
+                    superseding = reopeners.get(found["id"]) if found is not None else None
+                    found_rows.append(
+                        (e["timestamp"], e[WRITE_SEQ], e, found, superseding,
+                         "reopened" if superseding is not None else outcome,
+                         confidence, path_status)
                     )
-                )
-
-            # An explicit verdict is evidence even when the original attempt
-            # was never recorded (for example a pre-Selvedge Git revert).
-            # Paired verdicts stay folded into their attempt: no duplicate row.
-            for verdict in removals:
-                if (
-                    verdict["change_type"] not in _EXPLICIT_VERDICT_CHANGE_TYPES
-                    or verdict["id"] in closing_ids
-                ):
-                    continue
-                superseding = _superseding_of(verdict)
-                outcome = "rejected" if verdict["change_type"] == "reject" else "reverted"
-                results.append(
-                    self._annotate_attempt(
-                        verdict,
-                        outcome="reopened" if superseding is not None else outcome,
-                        confidence="exact",
-                        outcome_reasoning=verdict["reasoning"],
-                        superseding=superseding,
-                        path_status=path_status,
-                        match_type="exact" if entity_path else "substring",
-                    )
-                )
 
         if min_confidence == "proximity_high":
             # The explicit tier always clears the default floor.
-            results = [
-                r for r in results if r["confidence"] in ("exact", "proximity_high")
-            ]
+            found_rows = [r for r in found_rows if r[6] != "proximity_low"]
+        # Newest first. Write order settles equal times, so the cap is stable.
+        found_rows.sort(key=lambda r: r[:2], reverse=True)
+        return [
+            self._annotate_attempt(
+                e,
+                outcome=outcome,
+                confidence=confidence,
+                outcome_reasoning=cause["reasoning"] if cause is not None else "",
+                superseding=superseding,
+                path_status=path_status,
+                match_type="exact" if entity_path else "substring",
+            )
+            for _, _, e, cause, superseding, outcome, confidence, path_status in found_rows[:limit]
+        ]
 
-        # Newest-first, then cap.
-        results.sort(key=lambda r: r["timestamp"], reverse=True)
-        return results[:limit]
-
-    def get_decision_status(self, entity_path: str) -> dict:
+    def get_decision_status(
+        self, entity_path: str, *, project: str | None = None, exact: bool = False
+    ) -> dict:
         """Return the derived decision status and full trail for an entity.
 
         The read-side companion of :meth:`log_supersede` (v0.3.9.1). Walks
         the entity's timeline (exact path + dotted-prefix, same convention as
-        every other read) and derives:
+        every other read; ``exact`` leaves the prefix out) and derives:
 
           - ``status`` — ``"active"`` / ``"reverted"`` / ``"reopened"`` /
-            ``"no_history"``, from the latest event (see
-            :func:`_derive_path_status`).
+            ``"no_history"``. See :func:`selvedge.attribution.standing_of`. One
+            project's change cannot clear another project's verdict, so the
+            most cautious project speaks for the entity. Pass ``project`` to
+            ask about one of them.
+          - ``project`` — the project label the status describes, or ``""``.
+          - ``event_id`` — the event that decided the status, or ``""``.
+          - ``attempt_id`` — the earlier attempt that event closed, when that
+            can be told, else ``""``. Always ``""`` for a ``reject``.
           - ``status_line`` — a one-line, templated, deterministic summary
             suitable for printing verbatim. Explicit ``reject`` events read
             "rejected" here; the machine ``status`` and trail ``phase`` keep
@@ -2117,31 +2313,40 @@ class SelvedgeStorage:
         still populated when the entity has no history.
         """
         canonical = canonicalize_entity_path(entity_path)
-        prefix = f"{_escape_like(canonical)}.%"
-        with self._session() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM events
-                WHERE entity_path = ? OR entity_path LIKE ? ESCAPE '\\'
-                ORDER BY timestamp ASC
-                """,
-                (canonical, prefix),
-            ).fetchall()
+        with self._session(snapshot=True) as conn:
+            if exact:
+                trail = _path_timeline(conn, canonical)
+            else:
+                trail = _timeline(_entity_rows(conn, canonical, by_path=False))
+            links = _parent_links(conn, canonical, family=not exact)
+            by_id = _known_targets(conn, trail)
 
-        trail = [_coalesce_event_nullables(dict(r)) for r in rows]
-        superseded: dict[str, str] = {
-            e["supersedes"]: e["id"] for e in trail if e["supersedes"]
-        }
+        supersedes = [e for e in trail if e["change_type"] == "supersede"]
+        explicit = explicit_reopeners([*supersedes, *links], by_id)
+        reopeners = add_unnamed(trail, explicit)
+        asked = trail if project is None else [e for e in trail if project_of(e) == project]
+        status, latest, decided_in, shared = entity_standing(canonical, asked, reopeners, by_id)
+        shared = shared or len(asked) < len(trail)
+        project = project if project is not None else decided_in
+        attempt = None
+        if status == "reverted" and latest is not None:
+            attempt = closed_attempt(asked, latest)
+            # Say no more than recall does by default.
+            if attempt is not None and not _within_window(attempt, latest, _DEFAULT_WINDOW):
+                attempt = None
         for e in trail:
+            _coalesce_event_nullables(e)
             e["phase"] = _trail_phase(e["change_type"])
-            e["superseded_by"] = superseded.get(e["id"], "")
+            e["superseded_by"] = explicit[e["id"]]["id"] if e["id"] in explicit else ""
 
-        status = _derive_path_status(trail)
-        if status == "no_history":
+        if latest is None:
             status_line = f"no history recorded for '{canonical}'"
         else:
-            latest = trail[-1]
             when = latest["timestamp"][:10]
+            if latest["entity_path"] != canonical and status == "reverted":
+                when += f", '{latest['entity_path']}'"
+            if shared:
+                when += f" in project '{project}'" if project else " with no project label"
             why = (latest["reasoning"] or "").strip()
             why_part = f": {why}" if why else ""
             if latest["change_type"] == "reject":
@@ -2155,40 +2360,57 @@ class SelvedgeStorage:
 
         return {
             "entity_path": canonical,
+            "project": project,
+            "event_id": latest["id"] if latest is not None else "",
+            "attempt_id": attempt["id"] if attempt is not None else "",
             "status": status,
             "status_line": status_line,
             "trail": trail,
         }
 
     @staticmethod
+    def _reopened_ids(conn: sqlite3.Connection) -> set[str]:
+        """Ids of every event a supersede re-opened, across the store."""
+        links = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT rowid AS {WRITE_SEQ}, id, entity_path, project, change_type, supersedes "
+                "FROM events WHERE change_type = 'supersede'"
+            )
+        ]
+        targets: dict[str, dict] = {}
+        for link in links:
+            row = conn.execute(
+                "SELECT id, entity_path, project, change_type FROM events WHERE id = ?",
+                (link["supersedes"] or "",),
+            ).fetchone()
+            if row is not None:
+                targets[row["id"]] = dict(row)
+        reopened = set(explicit_reopeners(links, targets))
+        # Only imports and hand-written rows lack an id, so a path's full
+        # timeline is read only when one exists.
+        for path in {link["entity_path"] for link in links if not link["supersedes"]}:
+            timeline = _path_timeline(conn, path)
+            reopened.update(find_reopeners(timeline, {e["id"]: e for e in timeline if e["id"]}))
+        return reopened
+
+    @staticmethod
     def _entity_changed_after(
-        conn: sqlite3.Connection,
-        entity_path: str,
-        after_timestamp: str,
-        *,
-        exclude_id: str = "",
+        conn: sqlite3.Connection, decision: Mapping, now: datetime, entity_path: str, _after: str
     ) -> bool:
-        """True if ``entity_path`` has an event after ``after_timestamp``.
+        """True if ``entity_path`` changed after ``decision`` was recorded.
 
         The log-derived probe behind ``expires_when``'s
         ``entity:PATH:changes`` pattern (v0.3.11): exact path or dotted
-        prefix, same convention as every other read, over stored canonical
-        timestamps (fixed-width, so the text comparison is chronological).
-        ``exclude_id`` keeps the decision event itself from firing its own
-        condition.
+        prefix, same convention as every other read. ``_after`` is the
+        evaluator's copy of the decision's timestamp; the decision row also
+        carries the write order, which settles a date that says nothing.
         """
         canonical = canonicalize_entity_path(entity_path)
-        prefix = f"{_escape_like(canonical)}.%"
-        row = conn.execute(
-            """
-            SELECT 1 FROM events
-            WHERE (entity_path = ? OR entity_path LIKE ? ESCAPE '\\')
-              AND timestamp > ? AND id != ?
-            LIMIT 1
-            """,
-            (canonical, prefix, after_timestamp, exclude_id),
-        ).fetchone()
-        return row is not None
+        return _changed_since(
+            conn, decision, now, "(entity_path = ? OR entity_path LIKE ? ESCAPE '\\')",
+            (canonical, f"{_escape_like(canonical)}.%"),
+        )
 
     def get_stale_decisions(
         self,
@@ -2293,38 +2515,18 @@ class SelvedgeStorage:
         where = " AND ".join(clauses)
 
         results: list[dict] = []
-        with self._session() as conn:
+        with self._session(snapshot=True) as conn:
             candidates = conn.execute(
-                f"SELECT * FROM events WHERE {where} ORDER BY timestamp ASC",
+                f"SELECT rowid AS {WRITE_SEQ}, * FROM events WHERE {where} ORDER BY timestamp ASC",
                 params,
             ).fetchall()
             if not candidates:
                 return []
 
-            # Events a later supersede re-opens — explicit id-link or the
-            # issue #30 auto-link (id-less → latest prior removal on that
-            # path). Fetched once so the per-candidate loop stays a set
-            # membership test. Same rule as log_supersede / prior_attempts;
-            # not a path+time filter, which would drop untargeted siblings.
-            supersede_rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT id, entity_path, timestamp, supersedes "
-                    "FROM events WHERE change_type = 'supersede'"
-                ).fetchall()
-            ]
-            reopened_ids: set[str] = set()
-            if supersede_rows:
-                removal_placeholders = ",".join("?" for _ in _REMOVAL_CHANGE_TYPES)
-                removal_rows = [
-                    dict(r)
-                    for r in conn.execute(
-                        f"SELECT id, entity_path, timestamp FROM events "
-                        f"WHERE change_type IN ({removal_placeholders})",
-                        tuple(sorted(_REMOVAL_CHANGE_TYPES)),
-                    ).fetchall()
-                ]
-                reopened_ids = _reopened_event_ids(supersede_rows, removal_rows)
+            # Events a later supersede re-opened. Fetched once, and only the
+            # columns the shared rule needs, so the per-candidate loop stays
+            # a set membership test.
+            reopened_ids = self._reopened_ids(conn)
 
             # Active-use telemetry, fetched once: all entity-scoped read-tool
             # calls. Small in practice; matched in Python so the dotted-prefix
@@ -2353,31 +2555,53 @@ class SelvedgeStorage:
                 except (ValueError, TypeError):
                     continue
 
+            labels_by_path: list[tuple[str, str]] = []
+            if tool_calls:
+                first = project_of(dict(candidates[0]))
+                mixed = conn.execute(
+                    # Written as ranges so the project index answers it.
+                    "SELECT 1 FROM events WHERE project < ? OR project > ? "
+                    "OR (project IS NULL AND ? != '') LIMIT 1",
+                    (first, first, first),
+                ).fetchone()
+                if mixed is not None:
+                    labels_by_path = [
+                        (r["entity_path"], r["project"] or "")
+                        for r in conn.execute(
+                            "SELECT DISTINCT entity_path, project FROM events"
+                        )
+                    ]
+
             # Recent events, fetched once for the stale_when keyword scan.
             # Newest-first and bounded — only recent changes can plausibly
             # represent "the world changed since this decision".
-            has_stale_when = any(r["stale_when"] for r in candidates)
-            recent_events: list[dict] = []
-            if has_stale_when:
-                recent_events = [
-                    dict(r)
+            # Per project, so a busy neighbor cannot push a decision's own
+            # evidence out of the bounded scan.
+            recent_by_project: dict[str, list[tuple[datetime | None, dict]]] = {
+                label: [
+                    (_past_time(r["timestamp"], now_dt), dict(r))
                     for r in conn.execute(
-                        "SELECT id, timestamp, entity_path, reasoning, diff "
-                        "FROM events ORDER BY timestamp DESC LIMIT ?",
-                        (_STALE_WHEN_SCAN_LIMIT,),
+                        f"SELECT rowid AS {WRITE_SEQ}, id, timestamp, entity_path, reasoning, diff "
+                        "FROM events WHERE COALESCE(project, '') = ? "
+                        "ORDER BY timestamp DESC LIMIT ?",
+                        (label, _STALE_WHEN_SCAN_LIMIT),
                     ).fetchall()
                 ]
+                for label in {r["project"] or "" for r in candidates if r["stale_when"]}
+            }
 
+            words: dict[str, set[str]] = {}  # each scanned event's, read once
             for row in candidates:
                 ev = dict(row)
-                ev_ts = _parse_iso(ev["timestamp"])
+                # None for a legacy row nobody can date, which then has no due date.
+                ev_ts = _readable_time(ev["timestamp"])
                 if ev["id"] in reopened_ids:
                     continue  # later supersede re-opened this verdict
 
                 # Rule 1: revisit date passed + active use.
                 due_dt = None
                 signals: list[str] = []
-                if ev["revisit_after"]:
+                if ev["revisit_after"] and ev_ts is not None:
                     try:
                         due = resolve_revisit_due(ev["timestamp"], ev["revisit_after"])
                     except ValueError:
@@ -2387,17 +2611,18 @@ class SelvedgeStorage:
                         if any(
                             tc_dt >= ev_ts and _paths_related(tc_path, ev["entity_path"])
                             for tc_path, tc_dt in tool_calls
+                        ) and not any(
+                            # Receipts carry no project, so one on a path that
+                            # several projects share cannot be credited to this one.
+                            label != project_of(ev) and _paths_related(path, ev["entity_path"])
+                            for path, label in labels_by_path
                         ):
                             signals.append("queried")
                         # Signal 2: a later sibling shares the decision's changeset.
-                        if ev.get("changeset_id"):
-                            sibling = conn.execute(
-                                "SELECT 1 FROM events WHERE changeset_id = ? "
-                                "AND timestamp > ? AND id != ? LIMIT 1",
-                                (ev["changeset_id"], ev["timestamp"], ev["id"]),
-                            ).fetchone()
-                            if sibling is not None:
-                                signals.append("changeset_activity")
+                        if ev.get("changeset_id") and _changed_since(
+                            conn, ev, now_dt, "changeset_id = ?", (ev["changeset_id"],)
+                        ):
+                            signals.append("changeset_activity")
                         if signals:
                             due_dt = due
                         # else: pure age — active-use weighting drops the rule
@@ -2407,14 +2632,17 @@ class SelvedgeStorage:
                 matched_event_id = ""
                 if ev["stale_when"]:
                     condition_tokens = _keyword_tokens(ev["stale_when"])
-                    for cand in recent_events:  # newest first
+                    ev_at = _past_time(ev["timestamp"], now_dt)
+                    for cand_at, cand in recent_by_project[project_of(ev)]:  # newest first
                         if cand["id"] == ev["id"]:
                             continue
-                        if _parse_iso(cand["timestamp"]) <= ev_ts:
+                        if not _came_after(cand, cand_at, ev, ev_at):
                             continue
-                        overlap = condition_tokens & _keyword_tokens(
-                            f"{cand['entity_path']} {cand['reasoning']} {cand['diff']}"
-                        )
+                        if cand["id"] not in words:
+                            words[cand["id"]] = _keyword_tokens(
+                                f"{cand['entity_path']} {cand['reasoning']} {cand['diff']}"
+                            )
+                        overlap = condition_tokens & words[cand["id"]]
                         if len(overlap) >= _STALE_WHEN_MIN_OVERLAP:
                             matched_terms = sorted(overlap)
                             matched_event_id = cand["id"]
@@ -2434,9 +2662,7 @@ class SelvedgeStorage:
                             decision_timestamp=ev["timestamp"],
                             now=now_dt,
                             entity_changed_after=functools.partial(
-                                self._entity_changed_after,
-                                conn,
-                                exclude_id=ev["id"],
+                                self._entity_changed_after, conn, ev, now_dt
                             ),
                         )
                     except ValueError:
@@ -2465,7 +2691,7 @@ class SelvedgeStorage:
                 ):
                     continue  # no rule fired
 
-                annotated = {k: ("" if v is None else v) for k, v in ev.items()}
+                annotated = {k: ("" if v is None else v) for k, v in ev.items() if k != WRITE_SEQ}
                 if expires_fired:
                     annotated["flag"] = "expired"
                 elif due_dt is not None:

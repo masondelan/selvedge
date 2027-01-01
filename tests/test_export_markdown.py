@@ -224,3 +224,17 @@ def test_cli_writes_to_stdout_by_default(storage, runner):
     result = runner.invoke(cli, ["export", "--format", "markdown"])
     assert result.exit_code == 0
     assert result.stdout.startswith("# Selvedge decision log")
+
+
+def test_a_filtered_export_keeps_the_status_from_the_whole_history(runner, storage):
+    """--since used to drop the rejection, then call the entity active."""
+    storage.log_event(ChangeEvent(
+        entity_path="deps/cache", change_type="reject", timestamp="2026-01-01T00:00:00Z",
+        reasoning="Decided against another dependency."))
+    storage.log_event(ChangeEvent(
+        entity_path="deps/cache", change_type="modify", timestamp="2026-02-01T00:00:00Z",
+        reasoning="Raised the timeout."))
+    result = runner.invoke(cli, ["export", "--format", "markdown", "--since", "2026-01-15"])
+    assert result.exit_code == 0, result.output
+    assert "Raised the timeout." in result.output
+    assert "## Considered and rejected" in result.output

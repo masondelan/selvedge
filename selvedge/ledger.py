@@ -10,6 +10,7 @@ import sqlite3
 from pathlib import Path
 
 from . import chain
+from .attribution import link_holds
 from .storage import canonicalize_entity_path
 
 FIELDS = (
@@ -61,13 +62,24 @@ def read_ledger(db: Path, entities: list[str], limit: int = 100) -> dict:
             + f"SELECT {columns} FROM events e WHERE {where} ORDER BY e.timestamp DESC,e.id DESC"
         )
         all_rows = conn.execute(query, paths)
-        # Ids explicitly superseded anywhere in the store, to classify hidden rows.
-        superseded = {
-            row[0]
-            for row in conn.execute(
-                "SELECT supersedes FROM events WHERE change_type='supersede' AND supersedes IS NOT NULL"
-            )
-        }
+        # Supersession links that hold, anywhere in the store: stored links that
+        # cross entities or named projects are skipped, as every reader does.
+        superseded: dict[str, list[str]] = {}
+        revises: dict[str, str] = {}
+        for row in conn.execute(
+            "SELECT s.id, s.entity_path, s.project, s.change_type, s.supersedes, t.id AS target, "
+            "t.entity_path AS target_path, t.project AS target_project, t.agent AS target_agent "
+            "FROM events s JOIN events t ON t.id = s.supersedes "
+            "WHERE s.change_type='supersede' ORDER BY s.rowid"  # first written, first credited
+        ):
+            target = {
+                "id": row["target"],
+                "entity_path": row["target_path"],
+                "project": row["target_project"],
+            }
+            if link_holds(dict(row), target):
+                superseded.setdefault(row["target"], []).append(row["id"])
+                revises[row["id"]] = row["target_agent"] or ""
         events: list[dict] = []
         total = 0
         evidence_omitted = 0
@@ -85,24 +97,21 @@ def read_ledger(db: Path, entities: list[str], limit: int = 100) -> dict:
                 evidence_omitted += 1
         for event in events:
             # Resolve against the complete store, including older hidden rows.
-            event["superseded_by"] = [
-                row[0]
-                for row in conn.execute(
-                    "SELECT id FROM events WHERE change_type='supersede' AND supersedes=? ORDER BY timestamp,id",
-                    (event["id"],),
-                )
-            ]
-            event["revises_agent"] = ""
-            event["cross_agent_revision"] = False
-            if event["change_type"] == "supersede" and event["supersedes"]:
-                old = conn.execute(
-                    "SELECT agent FROM events WHERE id=?", (event["supersedes"],)
+            event["superseded_by"] = superseded.get(event["id"], [])
+            event["supersedes_link"] = ""
+            if event["supersedes"]:
+                known = conn.execute(
+                    "SELECT 1 FROM events WHERE id = ?", (event["supersedes"],)
                 ).fetchone()
-                if old:
-                    event["revises_agent"] = old[0] or ""
-                    event["cross_agent_revision"] = bool(
-                        old[0] and event["agent"] and old[0] != event["agent"]
-                    )
+                event["supersedes_link"] = (
+                    "valid" if event["id"] in revises else "invalid" if known else "missing"
+                )
+            event["revises_agent"] = revises.get(event["id"], "")
+            event["cross_agent_revision"] = bool(
+                event["revises_agent"]
+                and event["agent"]
+                and event["revises_agent"] != event["agent"]
+            )
         integrity = chain.verify_chain(conn)
         coverage = chain.chain_coverage(conn)
         head_seq, head_hash = chain.read_head(conn) if integrity["table_present"] else (0, "")
@@ -122,6 +131,19 @@ def read_ledger(db: Path, entities: list[str], limit: int = 100) -> dict:
         }
     finally:
         conn.close()
+
+
+def _names_line(event: dict, field_cap: int = 1200) -> str:
+    """What a stored ``supersedes`` id amounts to. A link every other reader
+    skips must not be printed here as a revision that took effect."""
+    named = _text(event["supersedes"], field_cap)
+    return {
+        "valid": f"Explicitly supersedes event {named}.",
+        "missing": f"Names event {named}, which is not in this store.",
+    }.get(
+        event["supersedes_link"],
+        f"Link ignored: it names event {named}, which it cannot re-open.",
+    )
 
 
 def _text(value: object, cap: int = 1200) -> str:
@@ -172,7 +194,7 @@ def render_ledger(report: dict, *, max_chars: int = 50000) -> str:
             if event[field]:
                 block.append(f"{label}: {_text(event[field])}")
         if event["supersedes"]:
-            block.append(f"Explicitly supersedes: {_text(event['supersedes'])}.")
+            block.append(_names_line(event))
         if event["superseded_by"]:
             block.append(f"Superseded by: {_text(', '.join(event['superseded_by']))}.")
         if event["cross_agent_revision"]:
@@ -235,7 +257,7 @@ def _compact_block(event: dict, field_cap: int) -> list[str]:
         if event[field]:
             lines.append(f"  {label}: {_text(event[field], field_cap)}")
     if event["supersedes"]:
-        lines.append(f"  Explicitly supersedes event {_text(event['supersedes'], field_cap)}.")
+        lines.append(f"  {_names_line(event, field_cap)}")
     if event["superseded_by"]:
         lines.append(
             "  Status: superseded by later explicit revision "

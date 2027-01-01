@@ -402,17 +402,17 @@ def test_explicit_revert_is_exact_even_outside_the_window(storage):
     assert rows[0]["outcome_reasoning"].startswith("Rolled back")
 
 
-def test_attempt_closed_by_reject_is_exact(storage):
+def test_reject_stands_on_its_own_row(storage):
+    """Contract change: this row used to be folded into the earlier attempt and
+    reported as its exact outcome. A reject names an option that was decided
+    against; nothing recorded says it was this attempt."""
     _log(storage, "a.b", "add", "2026-01-01T00:00:00Z", "Tried it.")
     _log(storage, "a.b", "reject", "2026-04-01T00:00:00Z", "Decided against after all.")
     rows = storage.get_prior_attempts(entity_path="a.b")
-    closed = next(r for r in rows if r["change_type"] == "add")
-    assert closed["outcome"] == "reverted"
-    assert closed["confidence"] == "exact"
-    # The reject was consumed as the closing — it does not ALSO surface as
-    # its own standalone row (no double-counting of one verdict).
-    assert [r["change_type"] for r in rows] == ["add"]
-
+    assert [(r["change_type"], r["outcome"], r["confidence"]) for r in rows] == [
+        ("reject", "rejected", "exact")
+    ]
+    assert rows[0]["current_status"] == "reverted"
 
 def test_proximity_heuristic_still_ties_break_implicit_removals(storage):
     """The v0.3.7 window still classifies plain removes — tiebreaker only,

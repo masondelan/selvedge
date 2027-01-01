@@ -21,10 +21,16 @@ MARKER = "00000000-0000-4000-8000-000000000002"
 UNRELATED = "00000000-0000-4000-8000-000000000003"
 
 
+class _EarlierRelease(SelvedgeStorage):
+    """Writes links the way 0.3.22 did. Current writers refuse these."""
+
+    _check_supersede_links = staticmethod(lambda conn, events: None)
+
+
 def _trace(tmp_path, target_project, marker_project, *, collapsed=False, parent=False):
     path = "users.email" if parent else "src/x.py::f"
     entity_type = "column" if parent else "function"
-    source = SelvedgeStorage(tmp_path / "sender.db")
+    source = _EarlierRelease(tmp_path / "sender.db")
     source.log_event_batch([
         ChangeEvent(id=TARGET, entity_path=path, entity_type=entity_type,
                     timestamp="2026-11-01T00:00:00Z", change_type="reject",

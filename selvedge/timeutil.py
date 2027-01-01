@@ -82,6 +82,34 @@ def normalize_timestamp(ts: str) -> str:
     return iso
 
 
+def parse_stored(ts: str) -> datetime:
+    """Parse a stored canonical UTC timestamp into an aware ``datetime``.
+
+    Stored timestamps always carry the ``Z`` suffix, so this is the inverse of
+    :func:`normalize_timestamp`, used for time arithmetic on stored events.
+    """
+    s = ts[:-1] + "+00:00" if ts.endswith(("Z", "z")) else ts
+    dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def readable_time(ts: str) -> datetime | None:
+    """The parsed time, or ``None`` for a legacy value nobody can read."""
+    try:
+        return parse_stored(ts)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def past_time(ts: str, now: datetime) -> datetime | None:
+    """The parsed time if it can order an event: readable, and not after ``now``."""
+    when = readable_time(ts)
+    return when if when is not None and when <= now else None
+
+
+
 def utc_now_iso() -> str:
     """Return the current time as a canonical UTC ISO 8601 string."""
     return normalize_timestamp(datetime.now(timezone.utc).isoformat())

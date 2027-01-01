@@ -27,7 +27,9 @@ Commands:
 """
 
 import json
+import sqlite3
 import sys
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
@@ -44,6 +46,7 @@ from . import prune as prune_mod
 from . import telemetry as telemetry_mod
 from . import update_check as update_check_mod
 from . import verify as verify_mod
+from .attribution import Standing
 from .config import get_db_path, init_project, resolve_setting
 from .expires_when import validate_expires_when
 from .logging_config import configure_logging
@@ -790,6 +793,15 @@ def _prune_events(db_path, event_days, yes, as_json):
 # ---------------------------------------------------------------------------
 
 
+def _project_tag(row: dict, *, shared: bool = False) -> str:
+    """Whose decision a row is, when the store says. Shown without its label,
+    one project's verdict reads as everyone's. ``shared`` marks missing labels."""
+    project = row.get("project")
+    if not project:
+        return "  [dim]no project label[/dim]" if shared else ""
+    return f"  [dim]project {_safe_markup(project)}[/dim]"
+
+
 @cli.command()
 @click.argument("entity_path")
 @click.option("--limit", "-n", default=20, show_default=True, help="Number of entries")
@@ -808,7 +820,9 @@ def diff(entity_path, limit, as_json):
     # stale-decisions active-use signal see CLI reads too, mirroring the MCP
     # `diff` tool and the `prior-attempts` CLI command.
     storage.record_tool_call("diff", entity_path=entity_path, agent="cli")
-    rows = storage.get_entity_history(entity_path, limit)
+    with storage._read_snapshot() as snapshot:
+        rows = snapshot.get_entity_history(entity_path, limit)
+        decision = snapshot.get_decision_status(entity_path)
 
     if as_json:
         click.echo(json.dumps(rows, indent=2))
@@ -834,6 +848,7 @@ def diff(entity_path, limit, as_json):
         change = row.get("change_type", "")
         if row.get("superseded_by"):
             change = f"{change} [dim](superseded)[/dim]"
+        change += _project_tag(row)
         table.add_row(
             fmt_ts(row.get("timestamp", "")),
             change,
@@ -845,7 +860,6 @@ def diff(entity_path, limit, as_json):
 
     # Derived decision state (v0.3.9.1) — the clear current-status line
     # under the trail.
-    decision = storage.get_decision_status(entity_path)
     status_styles = {"reverted": "red", "reopened": "cyan", "active": "green"}
     style = status_styles.get(decision["status"], "dim")
     console.print(f"  [dim]Status[/dim]  [{style}]{_safe_markup(decision['status_line'])}[/{style}]\n")
@@ -920,7 +934,7 @@ def blame(entity_path, as_json):
     _print_explanation(reason, left=4, dim=not recorded)
 
     # Derived decision state (v0.3.9.1) — the clear current-status line.
-    decision = storage.get_decision_status(entity_path)
+    decision = storage.get_decision_status(entity_path, project=row["project"] or "", exact=True)
     status_styles = {"reverted": "red", "reopened": "cyan", "active": "green"}
     style = status_styles.get(decision["status"], "dim")
     console.print(f"\n  [dim]Status[/dim]     [{style}]{_safe_markup(decision['status_line'])}[/{style}]")
@@ -1164,9 +1178,9 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
     labeled (match_type="fuzzy" with a similarity score).
 
     \b
-    Conservative by default: only the high-signal rows show — attempts closed
-    by an explicit revert/reject and standalone verdicts (confidence
-    "exact"), plus "tried, then reverted within the window" (proximity_high).
+    Conservative by default: only the high-signal rows show — every recorded
+    reject/revert as its own row (confidence "exact"), plus "tried, then
+    reverted within the window" (inferred, proximity_high).
     An empty result is the normal, good answer (exit 0) — pass --all to widen
     recall.
 
@@ -1266,7 +1280,7 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
             f"[cyan]{_safe_markup(r.get('entity_path', ''))}[/cyan]  "
             f"[green]{_safe_markup(r.get('change_type', ''))}[/green]  "
             f"[{outcome_style}]{outcome}[/{outcome_style}]  "
-            f"[dim]({confidence})[/dim]{fuzzy_tag}"
+            f"[dim]({confidence})[/dim]{_project_tag(r)}{fuzzy_tag}"
         )
         # The trail, one line per step: tried → reverted → re-opened. A
         # standalone verdict carries its own rationale: label it rejected
@@ -1307,16 +1321,20 @@ def prior_attempts_cmd(entity, description, fuzzy, show_all, window, limit, as_j
             )
         console.print()
 
-    # One clear current-status line per distinct entity in the result set.
-    statuses = {r["entity_path"]: r.get("current_status", "") for r in rows}
+    # One clear current-status line per distinct entity and project.
+    statuses = {
+        (r["entity_path"], r.get("project", "")): r.get("current_status", "") for r in rows
+    }
+    owners = Counter(path for path, _ in statuses)
     status_styles = {"reverted": "red", "reopened": "cyan", "active": "green"}
-    for path, status in sorted(statuses.items()):
+    for (path, label), status in sorted(statuses.items()):
         if not status:
             continue
         style = status_styles.get(status, "dim")
         console.print(
             f"  [bold]current status[/bold]  [cyan]{_safe_markup(path)}[/cyan]  "
             f"[{style}]{_safe_markup(status)}[/{style}]"
+            f"{_project_tag({'project': label}, shared=owners[path] > 1)}"
         )
     console.print()
 
@@ -1467,7 +1485,7 @@ def stale_cmd(entity, project, agent, limit, as_json):
         }.get(flag, "[red]due[/red]")
         overdue = f"{r.get('days_overdue', 0)}d" if r.get("revisit_due") else "—"
         table.add_row(
-            r.get("entity_path", ""),
+            f"{r.get('entity_path', '')}\n{_project_tag(r)}".rstrip(),
             r.get("change_type", ""),
             flag_cell,
             fmt_ts(r.get("revisit_due", "")),
@@ -1937,7 +1955,7 @@ def supersede_cmd(entity_path, reasoning, diff_text, constraint, stale_when, exp
         err_console.print(f"[red]error:[/red] {e}")
         sys.exit(2)
 
-    decision = storage.get_decision_status(stored.entity_path)
+    decision = storage.get_decision_status(stored.entity_path, project=stored.project)
 
     # The new advisory also applies to JSON mode without altering stdout or
     # the legacy warnings suppressed by that mode.
@@ -2198,10 +2216,10 @@ def backfill_commit(commit_hash, window, quiet):
 # ---------------------------------------------------------------------------
 
 
-def _read_export_history(since: str, entity: str, project: str, limit: int) -> list[dict]:
+def _read_export_history(
+    since: str, entity: str, project: str, limit: int
+) -> tuple[list[dict], dict[str, Standing]]:
     """Read export filters without creating a store or running migrations."""
-    import sqlite3
-
     from .storage import _coalesce_event_nullables, _escape_like, canonicalize_entity_path
 
     clauses = ["1=1"]
@@ -2222,13 +2240,25 @@ def _read_export_history(since: str, entity: str, project: str, limit: int) -> l
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA query_only=ON")
+        conn.execute("BEGIN")
         rows = conn.execute(
             f"SELECT * FROM events WHERE {' AND '.join(clauses)} ORDER BY timestamp DESC LIMIT ?",
             params,
         ).fetchall()
-        return [_coalesce_event_nullables(dict(row)) for row in rows]
+        history = [_coalesce_event_nullables(dict(row)) for row in rows]
+        return history, _export_standing(conn, history, project)
     finally:
         conn.close()
+
+
+def _export_standing(
+    conn: sqlite3.Connection, rows: list[dict], project: str
+) -> dict[str, Standing]:
+    """Each exported entity's status from its whole history. ``conn`` is the one
+    that read ``rows``, in the same transaction, so the two cannot disagree."""
+    from .storage import standing_by_path
+
+    return standing_by_path(conn, {row["entity_path"] for row in rows}, project) if rows else {}
 
 
 def _check_markdown_export(output: str, content: str) -> None:
@@ -2331,17 +2361,21 @@ def export(fmt, since, entity, project, limit, ndjson, collapse, output, check):
     effective_limit = limit if limit > 0 else 1_000_000
     if check:
         try:
-            rows = _read_export_history(resolved_since, entity, project, effective_limit)
+            rows, standing = _read_export_history(
+                resolved_since, entity, project, effective_limit
+            )
         except (OSError, sqlite3.Error) as exc:
             err_console.print(Text(f"Cannot read decision history: {exc}. Check SELVEDGE_DB and initialize or upgrade the store before checking."), soft_wrap=True)
             raise click.exceptions.Exit(1) from exc
     else:
-        rows = get_storage().get_history(
-            since=resolved_since,
-            entity_path=entity,
-            project=project,
-            limit=effective_limit,
-        )
+        with get_storage()._read_snapshot() as snapshot, snapshot._session() as conn:
+            rows = snapshot.get_history(
+                since=resolved_since,
+                entity_path=entity,
+                project=project,
+                limit=effective_limit,
+            )
+            standing = _export_standing(conn, rows, project) if fmt == "markdown" else {}
 
     if fmt == "agent-trace":
         from .exporters.agent_trace import (
@@ -2359,7 +2393,7 @@ def export(fmt, since, entity, project, limit, ndjson, collapse, output, check):
     elif fmt == "markdown":
         from .exporters.markdown import render_markdown
 
-        content = render_markdown(rows)
+        content = render_markdown(rows, standing=standing)
     elif fmt == "json":
         content = json.dumps(rows, indent=2)
     else:

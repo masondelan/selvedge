@@ -8,6 +8,44 @@ Selvedge uses [semantic versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- `prior_attempts` no longer reports an earlier change as `reverted / exact`
+  because a different option on the same entity was rejected. Each `reject` and
+  `revert` is its own `exact` row; links to earlier attempts are inferred.
+- A standing rejection no longer drops out of the session digest, decision status
+  and edit hook when a later change is logged or a different rejection is
+  re-opened. A `reject` now stands until a supersede names it.
+- The edit hook no longer prints an unrelated change as the attempt a rejection
+  was about, and names the entity and project when they differ.
+- A supersede on a parent entity re-opens the child verdict it names in every
+  reader, whatever case the parent was typed in, and stored links between
+  unrelated entities are ignored in all of them. The ledger no longer prints an
+  ignored link as an explicit revision.
+- Activity on a sibling or parent no longer hides a child's standing `reject` or
+  `revert` from the parent's status.
+- `blame` reports the status of the row's own project. The Markdown export takes
+  each status from the whole history, not the filtered rows, and names the
+  verdict behind a status when the filter left it out.
+- One unreadable legacy timestamp no longer makes `stale_decisions` fail, and a
+  date that does not exist, such as `2026-99-99`, no longer counts as the latest.
+- Differently labeled projects in one store no longer close, re-open, expire or
+  clear each other's decisions.
+- A future-dated event can no longer re-open a later rejection, and re-opening
+  one rejection no longer hides another on the same entity.
+- `supersedes` links are checked on every write path, including batches, under
+  the same write lock that selects the target. Ids must be strings (`0` is not
+  "no id"), and supersedes cannot form a loop, in a batch or through stored links.
+- Repeating a supersede without an id no longer slides onto an older rejection.
+- Each answer about a decision comes from one committed state of the store, so a
+  write landing mid-read cannot show a replaced rejection as re-opened.
+
+### Changed
+- Supersede without a `project` takes the verdict's label when the entity has
+  only one, and is refused when it has several. See
+  `docs/design/verdict-attribution.md` for the contract and what callers see.
+- The session digest, `diff`, `prior-attempts` and `stale` print the project
+  beside a labeled decision. The Markdown export does when an entity has several.
+
 ## [0.3.22]
 
 ### Changed

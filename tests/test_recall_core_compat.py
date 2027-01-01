@@ -80,13 +80,18 @@ class RecallCoreCompatibility(unittest.TestCase):
         self.assertEqual(report["integrity"]["status"], "intact")
         self.assertEqual(report["format"], "selvedge.prior-attempts/1")
 
-    def test_paired_verdict_is_not_duplicated(self):
+    def test_verdict_and_its_inferred_attempt_are_separate_rows(self):
+        """Contract change: the verdict used to be folded into the attempt."""
         attempt = self.record("modify")
-        closing = self.record(timestamp="2026-01-02T00:00:00Z")
+        verdict = self.record(timestamp="2026-01-02T00:00:00Z")
         report = prior_attempts_report(self.store, entity_path=attempt.entity_path)
-        self.assertEqual([r["id"] for r in report["attempts"]], [attempt.id])
-        self.assertNotEqual(report["attempts"][0]["id"], closing.id)
-        self.assertEqual(report["attempts"][0]["outcome_reasoning"], closing.reasoning)
+        self.assertEqual(
+            [(r["id"], r["confidence"]) for r in report["attempts"]],
+            [(verdict.id, "exact"), (attempt.id, "proximity_high")],
+        )
+        for row in report["attempts"]:
+            self.assertEqual(row["outcome"], "reverted")
+            self.assertEqual(row["outcome_reasoning"], verdict.reasoning)
 
     def test_targeted_supersession_leaves_sibling_closed(self):
         target = self.record()

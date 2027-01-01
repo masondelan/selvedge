@@ -64,7 +64,8 @@ def _import_revert(tmp_path: Path) -> str:
 
 @pytest.mark.parametrize("paired", [False, True])
 def test_git_import_recall_keeps_rationale_and_pairing(storage, tmp_path, paired):
-    """An importer-only history surfaces once; a recorded attempt still owns the pair."""
+    """An imported revert always surfaces as itself. A recorded attempt before it
+    is an inferred pair, so it appears only when weak matches are asked for."""
     attempt = None
     if paired:
         attempt = storage.log_event(ChangeEvent(
@@ -77,7 +78,6 @@ def test_git_import_recall_keeps_rationale_and_pairing(storage, tmp_path, paired
     assert closing["git_commit"] == commit
     assert closing["agent"] == GIT_IMPORT_AGENT
     assert closing["reasoning"] == RATIONALE
-    expected_id = attempt.id if attempt is not None else closing["id"]
 
     for lookup in ({"entity_path": ENTITY}, {"entity_path": "users"},
                    {"query": "Short-lived JWTs"}):
@@ -85,17 +85,21 @@ def test_git_import_recall_keeps_rationale_and_pairing(storage, tmp_path, paired
             rows = [row for row in storage.get_prior_attempts(
                 **lookup, min_confidence=confidence, window_minutes=1,
             ) if row["entity_path"] == ENTITY]
-            assert len(rows) == 1
-            row = rows[0]
-            assert row["id"] == expected_id
+            inferred = [row for row in rows if row["id"] != closing["id"]]
+            [row] = [row for row in rows if row["id"] == closing["id"]]
             assert row["outcome"] == "reverted"
             assert row["confidence"] == "exact"
-            assert row["outcome_reasoning"] == RATIONALE
+            assert row["reasoning"] == row["outcome_reasoning"] == RATIONALE
             assert row["match_type"] == ("substring" if "query" in lookup else "exact")
-            if attempt is None:
-                assert row["reasoning"] == RATIONALE
-                assert row["git_commit"] == commit
-                assert row["agent"] == GIT_IMPORT_AGENT
+            assert row["git_commit"] == commit
+            assert row["agent"] == GIT_IMPORT_AGENT
+            if attempt is None or confidence == "proximity_high":
+                assert inferred == []
+            else:
+                assert [
+                    (r["id"], r["outcome"], r["confidence"], r["outcome_reasoning"])
+                    for r in inferred
+                ] == [(attempt.id, "reverted", "proximity_low", RATIONALE)]
 
 
 @pytest.mark.parametrize("change_type,outcome", [("revert", "reverted"), ("reject", "rejected")])

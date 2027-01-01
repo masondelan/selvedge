@@ -26,6 +26,12 @@ document leads with what not to do rather than with a chronology.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from datetime import datetime, timezone
+
+from ..attribution import WRITE_SEQ, Standing, entity_standing, find_reopeners, project_of
+from ..timeutil import past_time
+
 _REVERTED = "reverted"
 _REJECTED = "rejected"
 _REOPENED = "reopened"
@@ -85,36 +91,57 @@ def _group_by_entity(events: list[dict]) -> dict[str, list[dict]]:
     for event in events:
         grouped.setdefault(event["entity_path"], []).append(event)
     for trail in grouped.values():
-        trail.sort(key=lambda e: (e["timestamp"], e["id"]))
+        trail.sort(key=lambda e: (e["timestamp"], e["id"] or ""))
     return grouped
 
 
-def _status_of(trail: list[dict], removal_types: frozenset[str]) -> str:
-    """Derive an entity's presentation category from its trail.
+def _standing_from(events: list[dict]) -> dict[str, Standing]:
+    """Each entity's standing, worked out from the supplied events alone.
 
-    Follows `storage._derive_path_status`, but names explicit rejections
-    separately so a path decided against is not described as a rollback.
-    The storage/API status remains the broader negative-verdict bucket.
+    For callers without a store at hand. Event dicts carry no write order, so
+    their dates stand in for it. A date that is unreadable or still to come says
+    nothing, so such an event counts as the latest and its verdict as standing.
+    Ids are resolved across every supplied event, because a supersede may sit on
+    a parent of the entity it re-opens.
     """
-    latest = trail[-1]
-    if latest["change_type"] == "reject":
-        return _REJECTED
-    if latest["change_type"] in removal_types:
-        return _REVERTED
-    if latest["change_type"] == "supersede":
-        return _REOPENED
-    return "active"
+    now = datetime.now(timezone.utc)
+    dated = [(when, e["id"] or "", e) for e in events if (when := past_time(e["timestamp"], now))]
+    ordered = [{**e, WRITE_SEQ: i} for i, (_, _, e) in enumerate(sorted(dated, key=lambda d: d[:2]))]
+    ordered += sorted(
+        (e for e in events if not past_time(e["timestamp"], now)),
+        key=lambda e: (e["timestamp"], e["id"] or ""),
+    )
+    by_id = {e["id"]: e for e in ordered if e.get("id")}
+    reopeners = find_reopeners(ordered, by_id)
+    trails: dict[str, list[dict]] = {}
+    for event in ordered:
+        trails.setdefault(event["entity_path"], []).append(event)
+    return {path: entity_standing(path, trail, reopeners, by_id) for path, trail in trails.items()}
 
 
-def render_markdown(events: list[dict], title: str = "Selvedge decision log") -> str:
+def _category(standing: Standing) -> str:
+    """The heading for a status. Explicit rejections are named separately, so a
+    path decided against is not described as a rollback."""
+    if standing.status == "reverted" and standing.event is not None:
+        return _REJECTED if standing.event["change_type"] == "reject" else _REVERTED
+    return _REOPENED if standing.status == "reopened" else "active"
+
+
+def render_markdown(
+    events: list[dict],
+    title: str = "Selvedge decision log",
+    *,
+    standing: Mapping[str, Standing] | None = None,
+) -> str:
     """Render events as a deterministic Markdown digest.
 
     ``events`` is any list of event dicts from the storage read paths. Order
     of the input does not matter — everything is re-sorted here, which is what
-    makes the output stable across regenerations.
+    makes the output stable across regenerations. ``standing`` carries each
+    entity's status from the store (see ``storage.standing_by_path``). Pass it
+    whenever ``events`` is a filtered list: the event that decides a status may
+    be one the filter left out, and is then named from here.
     """
-    from ..storage import _REMOVAL_CHANGE_TYPES
-
     lines = [
         f"# {title}",
         "",
@@ -130,9 +157,12 @@ def render_markdown(events: list[dict], title: str = "Selvedge decision log") ->
         return "\n".join(lines)
 
     grouped = _group_by_entity(events)
+    decided = dict(standing or {})
+    if grouped.keys() - decided.keys():
+        decided = {**_standing_from(events), **decided}
     by_status: dict[str, list[str]] = {status: [] for status in _STATUS_ORDER}
-    for entity_path, trail in grouped.items():
-        by_status[_status_of(trail, _REMOVAL_CHANGE_TYPES)].append(entity_path)
+    for entity_path in grouped:
+        by_status[_category(decided[entity_path])].append(entity_path)
 
     counts = ", ".join(
         f"{len(by_status[s])} {_STATUS_HEADINGS[s][0].lower()}"
@@ -149,14 +179,34 @@ def render_markdown(events: list[dict], title: str = "Selvedge decision log") ->
         heading, blurb = _STATUS_HEADINGS[status]
         lines += [f"## {heading}", "", blurb, ""]
         for entity_path in paths:
-            lines += _render_entity(entity_path, grouped[entity_path])
+            lines += _render_entity(entity_path, grouped[entity_path], decided[entity_path])
 
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _render_entity(entity_path: str, trail: list[dict]) -> list[str]:
+def _render_entity(entity_path: str, trail: list[dict], standing: Standing) -> list[str]:
     """One entity's section: heading, constraint, then its trail oldest-first."""
     lines = [f"### `{entity_path}` <a id=\"{_anchor(entity_path)}\"></a>", ""]
+
+    # Two projects can share a path. Then every line says whose it is, or one
+    # project's verdict reads as the other's.
+    def project_note(project: str) -> str:
+        if not standing.shared:
+            return ""
+        return f", project {_escape(project)}" if project else ", no project label"
+
+    event = standing.event
+    if event is not None and _category(standing) != "active":
+        if all(e["id"] != event["id"] for e in trail):
+            where = (
+                f" on `{event['entity_path']}`" if event["entity_path"] != entity_path else ""
+            )
+            reasoning = _escape(event["reasoning"] or "") or "_no reasoning recorded_"
+            lines += [
+                f"**Decided by an event not listed here:** {event['change_type']}{where} "
+                f"({event['timestamp'][:10]}{project_note(standing.project)}): {reasoning}",
+                "",
+            ]
 
     # A constraint is the most reusable thing in a trail — the testable
     # principle rather than the narrative — so it goes above the timeline.
@@ -171,7 +221,8 @@ def _render_entity(entity_path: str, trail: list[dict]) -> list[str]:
         when = event["timestamp"][:10]
         who = f" — {_escape(event['agent'])}" if event.get("agent") else ""
         reasoning = _escape(event["reasoning"]) or "_no reasoning recorded_"
-        lines.append(f"- **{event['change_type']}** ({when}{who}): {reasoning}")
+        whose = project_note(project_of(event))
+        lines.append(f"- **{event['change_type']}** ({when}{whose}{who}): {reasoning}")
         if event.get("revisit_after"):
             lines.append(f"  - revisit after: {_escape(event['revisit_after'])}")
         if event.get("changeset_id"):

@@ -587,16 +587,20 @@ def _block_message(blocked: list[dict]) -> str:
     fix.
     """
     lines = [
-        "Selvedge: blocked — this edit touches entity(ies) that were tried "
-        "before and REVERTED, and prior_attempts has not been checked this "
-        "session.",
+        "Selvedge: blocked — this edit touches entity(ies) with a standing "
+        "REJECTED or REVERTED decision, and prior_attempts has not been "
+        "checked this session.",
         "",
     ]
     for item in blocked[:_MAX_BLOCKED_REPORTED]:
         lines.append(f"  entity: {item['entity']}")
         if item["tried_reasoning"]:
             lines.append(f"    tried:    {item['tried_reasoning']}")
-        lines.append(f"    reverted: {item['reverted_reasoning'] or '(no reasoning recorded)'}")
+        where = f" ({item['where']})" if item.get("where") else ""
+        lines.append(
+            f"    {item.get('verdict', 'reverted')}{where}: "
+            f"{item['reverted_reasoning'] or '(no reasoning recorded)'}"
+        )
         lines.append("")
     if len(blocked) > _MAX_BLOCKED_REPORTED:
         lines.append(f"  (+{len(blocked) - _MAX_BLOCKED_REPORTED} more entities)")
@@ -676,15 +680,19 @@ def evaluate(payload: dict, *, now: datetime | None = None) -> Decision:
         if decision["status"] != "reverted":
             continue  # active / reopened / unknown — nothing to enforce
         trail = decision["trail"]
-        reverted_event = trail[-1]
-        tried_event = next(
-            (e for e in reversed(trail[:-1]) if e["phase"] == "tried"), None
-        )
+        by_id = {e["id"]: e for e in trail}
+        verdict = by_id[decision["event_id"]]
+        attempt = by_id.get(decision["attempt_id"])
+        where = [verdict["entity_path"]] if verdict["entity_path"] != decision["entity_path"] else []
+        if len({e["project"] for e in trail}) > 1:
+            where.append(f"project {verdict['project']}" if verdict["project"] else "no project")
         blocked.append(
             {
                 "entity": decision["entity_path"],
-                "reverted_reasoning": reverted_event["reasoning"],
-                "tried_reasoning": tried_event["reasoning"] if tried_event else "",
+                "verdict": "rejected" if verdict["change_type"] == "reject" else "reverted",
+                "where": ", ".join(where),
+                "reverted_reasoning": verdict["reasoning"],
+                "tried_reasoning": attempt["reasoning"] if attempt else "",
             }
         )
 

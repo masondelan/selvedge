@@ -71,7 +71,7 @@ migration, dependency or new tool. Stored history is not edited. Links between
 entities or named projects that 0.3.22 already stored stay in the log, and
 readers skip them.
 
-## Decisions to confirm
+## Decisions
 
 1. **Adding something you once rejected does not clear the rejection.** The edit
    hook keeps asking for a `prior_attempts` check on that entity until someone

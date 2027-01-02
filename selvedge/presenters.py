@@ -105,8 +105,14 @@ def blame_payload(storage: SelvedgeStorage, entity_path: str) -> BlameResult:
     differently (``agent="cli"`` vs the MCP default), so that stays with each
     entry point.
     """
-    row = storage.get_blame(entity_path)
-    if not row:
+    with storage._read_snapshot() as snapshot:
+        row = snapshot.get_blame(entity_path)
+        # Derived decision state for this row's own entity and project, so a status
+        # is never another project's (or a child entity's) printed beside this row.
+        decision = snapshot.get_decision_status(
+            entity_path, project=row["project"] or "", exact=True
+        ) if row else None
+    if row is None or decision is None:
         miss: BlameResult = dict(EMPTY_BLAME)  # type: ignore[assignment]
         miss["error"] = f"No history found for '{entity_path}'"
         return miss
@@ -116,9 +122,6 @@ def blame_payload(storage: SelvedgeStorage, entity_path: str) -> BlameResult:
     populated: BlameResult = dict(EMPTY_BLAME)  # type: ignore[assignment]
     populated.update(row)  # type: ignore[typeddict-item]
 
-    # Derived decision state: entity-level status, plus whether THIS event has
-    # been overridden by a later supersede.
-    decision = storage.get_decision_status(entity_path)
     populated["status"] = decision["status"]
     populated["superseded_by"] = next(
         (e["superseded_by"] for e in decision["trail"] if e["id"] == populated["id"]),

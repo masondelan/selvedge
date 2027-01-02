@@ -87,38 +87,39 @@ def build_digest(db_path: object, max_bytes: int) -> str:
     """
     from ..storage import SelvedgeStorage
 
-    storage = SelvedgeStorage(db_path)  # type: ignore[arg-type]
+    with SelvedgeStorage(db_path)._read_snapshot() as storage:  # type: ignore[arg-type]
+        review_rows = storage.get_stale_decisions(limit=storage.count())
+        reverted = storage.get_reverted_entities(limit=_MAX_PER_SECTION)
+        changesets = storage.list_changesets()
     sections: list[str] = []
 
     # The storage query already evaluates all candidates before applying its
     # limit. Keep their annotations for standing rows outside the first five,
     # avoiding repeated per-entity queries and mismatched sibling verdicts.
-    review_rows = storage.get_stale_decisions(limit=storage.count())
     review_by_id = {row["id"]: row for row in review_rows}
     due = review_rows[:_MAX_PER_SECTION]
     if due:
         lines = ["Decisions due for a revisit:"]
         for row in due:
-            entity = row["entity_path"]
+            entity = _named(row)
             why = row["reasoning"] or "(no reasoning recorded)"
             lines.append(f"  - {entity} [{_review_note(row)}]: {why}")
         sections.append("\n".join(lines))
 
-    reverted = storage.get_reverted_entities(limit=_MAX_PER_SECTION)
     if reverted:
         lines = ["Recorded as REJECTED or REVERTED — check prior_attempts and review flags:"]
         for row in reverted:
             why = row["reasoning"] or "(no reasoning recorded)"
             review = review_by_id.get(row["id"])
             if review:
-                lines.append(f"  - {row['entity_path']} [{_review_note(review)}]: {why}")
+                lines.append(f"  - {_named(row)} [{_review_note(review)}]: {why}")
             else:
-                lines.append(f"  - {row['entity_path']}: {why}")
+                lines.append(f"  - {_named(row)}: {why}")
         sections.append("\n".join(lines))
 
     # `list_changesets` has no limit parameter — it is a grouped summary, and
     # slicing here keeps that method's contract untouched.
-    recent = storage.list_changesets()[:_MAX_PER_SECTION]
+    recent = changesets[:_MAX_PER_SECTION]
     names = ", ".join(c["changeset_id"] for c in recent if c.get("changeset_id"))
     if names:
         sections.append(f"Recent changesets: {names}")
@@ -132,6 +133,11 @@ def build_digest(db_path: object, max_bytes: int) -> str:
     )
     digest = header + "\n\n" + "\n\n".join(sections)
     return _cap(digest, max_bytes)
+
+
+def _named(row: dict) -> str:
+    """The entity, and whose decision it is when the store says."""
+    return row["entity_path"] + (f" (project {row['project']})" if row["project"] else "")
 
 
 def _review_note(row: dict) -> str:

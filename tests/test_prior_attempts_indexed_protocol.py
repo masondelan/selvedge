@@ -1,8 +1,7 @@
 """Dense recall parity through actual CLI and stdio, with bounded timing samples.
 
 Both arms import and launch the same candidate package and harness. Only the
-baseline subprocess replaces get_prior_attempts with the frozen reference
-from the previous head. Timing data is exploratory, not a release benchmark:
+baseline subprocess replaces get_prior_attempts with the brute-force reference. Timing data is exploratory, not a release benchmark:
 warm stdio includes transport, serialization and local call receipt writes;
 cold CLI also includes Python, harness and CLI startup.
 """
@@ -137,14 +136,17 @@ def _snapshot(storage):
 
 def _assert_control_rows(rows):
     by_id = {row["id"]: row for row in rows}
-    assert by_id["attempt-a"]["outcome"] == "reopened"
-    assert by_id["attempt-a"]["superseded_by"] == "supersede-a"
-    assert by_id["attempt-b"]["outcome"] == "reverted"
-    assert by_id["attempt-b"]["superseded_by"] == ""
-    assert by_id["attempt-c"]["outcome"] == "reopened"
-    assert by_id["attempt-c"]["superseded_by"] == "supersede-c"
-    assert by_id["sibling"]["outcome"] == "rejected"
-    assert by_id["sibling"]["superseded_by"] == ""
+    for verdict, outcome, reopener in (
+        ("reject-a", "reopened", "supersede-a"),
+        ("reject-b", "rejected", ""),
+        ("reject-c", "reopened", "supersede-c"),
+        ("sibling", "rejected", ""),
+    ):
+        assert by_id[verdict]["outcome"] == outcome
+        assert by_id[verdict]["confidence"] == "exact"
+        assert by_id[verdict]["superseded_by"] == reopener
+    # Nothing recorded ties a rejection to an attempt, so none is claimed.
+    assert not {"attempt-a", "attempt-b", "attempt-c"} & set(by_id)
     assert "excluded" not in by_id
 
 

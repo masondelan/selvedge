@@ -110,6 +110,17 @@ for (const anchor of document.querySelectorAll(".node a")) {
     if (target && !target.hidden) target.focus({preventScroll: true});
   });
 }
+for (const anchor of document.querySelectorAll("a[data-revision-target]")) {
+  anchor.addEventListener("click", () => {
+    const target = document.getElementById(anchor.dataset.revisionTarget);
+    if (!target) return;
+    if (target.hidden) {
+      search.value = ""; kind.value = "all"; applyFilter();
+      status.textContent = "Filters cleared to reveal linked record. " + status.textContent;
+    }
+    target.focus({preventScroll: true});
+  });
+}
 document.getElementById("controls").hidden = false;
 applyFilter();
 """
@@ -336,7 +347,8 @@ def _table(events: list[dict], links: list[dict], indices: dict[str, int]) -> st
             reason.append(f'<p class="muted">Truncated fields: {_display(", ".join(clipped))}.</p>')
         target = revisions.get(row["id"])
         if target is not None:
-            revision = f'<a href="#record-{target}">Recorded supersession → record {target + 1}</a>'
+            revision = (f'<a href="#record-{target}" data-revision-target="record-{target}">'
+                        f'Recorded supersession → record {target + 1}</a>')
         elif row["revision_reference"] == "unresolved":
             revision = "Unresolved reference"
         else:

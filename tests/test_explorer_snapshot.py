@@ -568,6 +568,10 @@ def test_render_graph_table_and_explicit_edge_use_identical_records(tmp_path):
     assert b"outside-scope" not in document and b"elsewhere" not in document
     assert b"Unresolved reference" in document
     assert b"Recorded supersession" in document
+    revision_links = [attrs for tag, attrs in parser.tags
+                      if tag == "a" and "data-revision-target" in attrs]
+    assert revision_links == [{"href": "#record-2", "data-revision-target": "record-2"}]
+    assert "Filters cleared to reveal linked record." in parser.inline["script"]
     assert b"<noscript>" in document and b"<table>" in document
 
 

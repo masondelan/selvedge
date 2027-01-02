@@ -279,9 +279,9 @@ def cli(ctx: click.Context):
     # controlled by SELVEDGE_LOG_LEVEL (default WARNING).
     configure_logging()
 
-    # Both demo modes are disposable; export decides after option parsing
-    # whether it is a read-only drift check or a normal export.
-    if ctx.invoked_subcommand not in ("demo", "export"):
+    # Demo and Explorer export are offline; export decides after option
+    # parsing whether it is a read-only drift check or a normal export.
+    if ctx.invoked_subcommand not in ("demo", "export", "explorer-export"):
         _start_background_tasks()
 
 
@@ -306,6 +306,57 @@ def _start_background_tasks() -> None:
     # consent, kill switches, CI, dev installs, the 24h interval — happens
     # inside the daemon thread. See selvedge/telemetry.py + docs/telemetry.md.
     telemetry_mod.ping_async("cli")
+
+
+# ---------------------------------------------------------------------------
+# experimental explorer-export
+# ---------------------------------------------------------------------------
+
+
+@cli.command("explorer-export")
+@click.option("--repo", required=True, help="Explicit absolute project directory.")
+@click.option("--snapshot", required=True, help="Explicit absolute detached, trusted snapshot.")
+@click.option("--closed-snapshot", is_flag=True, help="Confirm the snapshot is detached and quiesced.")
+@click.option("--project", required=True, help="Literal project label (empty means unlabeled only).")
+@click.option("--output", required=True, help="New absolute HTML file in an existing private 0700 directory outside the repository.")
+@click.option("--entity", "entities", multiple=True, help="Optional entity prefixes (repeatable).")
+@click.option("--limit", type=click.IntRange(1, 1000), default=100, show_default=True)
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable receipt.")
+def explorer_export(repo, snapshot, closed_snapshot, project, output, entities, limit, as_json):
+    """Experimental offline export; never create a backup or open a live store."""
+    from .explorer_export import ExplorerExportError, export_explorer
+    from .explorer_snapshot import ExplorerError
+
+    try:
+        receipt = export_explorer(
+            repo=repo, snapshot=snapshot, closed_snapshot=closed_snapshot,
+            project=project, output=output, entities=entities, limit=limit,
+        )
+    except (ExplorerError, ExplorerExportError) as exc:
+        if exc.code in ("project", "scope", "limit", "snapshot_required"):
+            status = 2
+        elif exc.code == "unsupported_host":
+            status = 4
+        elif exc.code in (
+            "snapshot_missing", "source_size", "snapshot_format", "schema", "row",
+            "projection_budget", "snapshot_invalid", "render_error",
+        ):
+            status = 5
+        else:
+            status = 3
+        error = {
+            "format": "selvedge.explorer-export/0",
+            "status": "error",
+            "code": exc.code,
+            "message": str(exc),
+            "incomplete_output_possible": getattr(exc, "incomplete", False),
+        }
+        click.echo(json.dumps(error, ensure_ascii=True) if as_json else f"{exc.code}: {exc}")
+        raise click.exceptions.Exit(status) from None
+    click.echo(json.dumps(receipt, ensure_ascii=True) if as_json else (
+        f"Exported {receipt['shown']} projected records to the explicit private HTML file. "
+        "Review recorded assertions before sharing."
+    ))
 
 
 # ---------------------------------------------------------------------------

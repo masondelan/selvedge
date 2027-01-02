@@ -399,7 +399,14 @@ hidden = false; centerNode("0",true); assert.ok(inside(view,layouts[0].card));
 near(cameraScale(view,graphSize),1); assert.equal(fitMode,false);
 graphSize = [620,550]; syncCameraViewport(); near(cameraScale(view,graphSize),1); aspect(view,graphSize);
 switchView(false); assert.equal(viewport(),null);
-visible.clear(); switchView(true); near(cameraScale(view,graphSize),1);
+hidden = true; visible = new Set(["1"]); switchView(true);
+assert.ok(inside(view,[38,82,192,92])); assert.equal(fitMode,true);
+assert.ok(!inside(view,layouts[0].card));
+// Direct filter recovery: an existing offscreen camera must fit the surviving card.
+hidden = false; centerNode("0",true); hidden = true;
+fitIfNoVisibleCards(); assert.ok(inside(view,[38,82,192,92]));
+// Do not reset an intentional pan when a surviving card still intersects.
+const beforePan = [...view]; fitIfNoVisibleCards(); assert.deepEqual(view,beforePan);
 """
     result = run([node, "-e", policy + methods + switch + controls], capture_output=True, text=True,
                  timeout=15, check=False)

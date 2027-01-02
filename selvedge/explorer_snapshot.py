@@ -353,11 +353,13 @@ def _project(conn: sqlite3.Connection, project: str, paths: list[str], limit: in
         f"CASE WHEN typeof(project)='text' AND length(CAST(project AS BLOB))<={MAX_PROJECT_BYTES} "
         "THEN CAST(project AS BLOB) END AS actual_project"
     ]
+    identity_exprs = {}
     for field, cap in _IDENTITY_LIMITS.items():
-        fields.append(
+        identity_exprs[field] = (
             f'CASE WHEN typeof("{field}")=\'text\' AND length(CAST("{field}" AS BLOB)) BETWEEN 1 AND {cap} '
-            f'THEN CAST("{field}" AS BLOB) END AS "{field}"'
+            f'THEN CAST("{field}" AS BLOB) END'
         )
+    fields.extend(f'{expr} AS "{field}"' for field, expr in identity_exprs.items())
     for field in _TEXT_FIELDS:
         fields.append(
             f'CASE WHEN "{field}" IS NULL OR "{field}"=\'\' THEN X\'\' WHEN typeof("{field}")=\'text\' '
@@ -369,9 +371,19 @@ def _project(conn: sqlite3.Connection, project: str, paths: list[str], limit: in
         f'AND length(CAST(supersedes AS BLOB))<={MAX_ID_BYTES} THEN CAST(supersedes AS BLOB) END AS target'
     )
     fields.append(f"CASE WHEN {evidence} THEN 1 ELSE 0 END AS evidence")
+    # Pick bounded rowids using the original projected identity sort keys
+    # before computing clipped text fields. Raw timestamp/id ordering would
+    # change the selected set for malformed fields (which become NULL here).
+    # Only rowids and bounded keys enter the inner sorter; no secondary index
+    # is used. The exact supported events schema is a rowid table: its TEXT
+    # primary key is nullable in table_xinfo, unlike WITHOUT ROWID.
+    # Keep the outer order, independent scope checks and all resource limits.
     cursor = conn.execute(
-        f"SELECT {','.join(fields)} FROM events NOT INDEXED WHERE {where} "
-        "ORDER BY timestamp COLLATE BINARY DESC,id COLLATE BINARY DESC LIMIT ?",
+        f"SELECT {','.join(fields)} FROM events NOT INDEXED WHERE rowid IN ("
+        f"SELECT rowid FROM events NOT INDEXED WHERE {where} "
+        f"ORDER BY {identity_exprs['timestamp']} COLLATE BINARY DESC,"
+        f"{identity_exprs['id']} COLLATE BINARY DESC LIMIT ?) "
+        "ORDER BY timestamp COLLATE BINARY DESC,id COLLATE BINARY DESC",
         [*params, limit],
     )
     events: list[dict] = []

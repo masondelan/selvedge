@@ -367,6 +367,72 @@ def test_default_limit_and_1001_row_omission_counts(tmp_path):
 
 
 @requires_projection
+def test_dense_ascending_history_selects_before_clipping(tmp_path):
+    # The valid source is much larger than the display limit. The ordinary
+    # 4M VM-step guard must remain enabled: computing every clipped field
+    # before selecting the newest rows used to exhaust it on long histories.
+    from datetime import datetime, timedelta, timezone
+
+    epoch = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    events = [
+        ChangeEvent(
+            id=f"dense-{i:05d}",
+            timestamp=(epoch + timedelta(seconds=i // 3)).isoformat(),
+            project="other" if i % 31 == 0 else "P",
+            entity_path="main.item" if i % 4 == 0 else "main.other",
+            change_type="reject", reasoning=f"reason-{i}",
+        )
+        for i in range(35_000)
+    ]
+    snapshot = _snapshot(tmp_path / "dense.sqlite", events)
+    before = _tree(tmp_path)
+    for paths, limit in (((), 1000), (("main.item",), 100)):
+        selected = sorted(
+            (row for row in events if row.project == "P" and
+             (not paths or any(row.entity_path == p or
+                              row.entity_path.startswith(p + ".") for p in paths))),
+            key=lambda row: (row.timestamp, row.id), reverse=True,
+        )
+        result = _read(snapshot, entities=paths, limit=limit)
+        assert result["total_matching"] == len(selected)
+        assert result["shown"] == limit
+        assert result["omitted_by_limit"] == len(selected) - limit
+        assert result["omitted_by_budget"] == 0
+        assert [(row["id"], row["reasoning"]) for row in result["events"]] == [
+            (row.id, row.reasoning) for row in selected[:limit]
+        ]
+    assert _tree(tmp_path) == before
+
+
+@requires_projection
+@pytest.mark.parametrize(("field", "value"), [
+    ("timestamp", "CAST('2027-01-01T00:00:00Z' AS BLOB)"),
+    ("timestamp", "printf('%0130d', 0)"),
+    ("id", "CAST('zz-malformed' AS BLOB)"),
+    ("id", "printf('zz%0258d', 0)"),
+])
+def test_projection_limit_preserves_bounded_identity_sort(tmp_path, field, value):
+    snapshot = _snapshot(tmp_path / "malformed.sqlite", [
+        _event("valid", minute=10),
+        _event("malformed", minute=10),
+    ])
+    with closing(sqlite3.connect(snapshot)) as conn:
+        conn.execute(f"UPDATE events SET {field}={value} WHERE id='malformed'")
+        conn.commit()
+    before = _tree(tmp_path)
+    # Original sort keys are CASE-clipped TEXT-to-BLOB aliases. Bad type or
+    # oversize becomes NULL, so the valid exact record wins at this limit.
+    result = _read(snapshot, limit=1)
+    assert [row["id"] for row in result["events"]] == ["valid"]
+    assert result["total_matching"] == 2 and result["omitted_by_limit"] == 1
+    # A selected malformed identity must still fail closed, never be skipped.
+    with pytest.raises(explorer.ExplorerError) as invalid:
+        _read(snapshot, limit=2)
+    assert invalid.value.code == "row"
+    assert _tree(tmp_path) == before
+
+
+@requires_projection
 def test_in_memory_authorizer_denies_writes_attach_and_functions(tmp_path, monkeypatch):
     snapshot = _snapshot(tmp_path / "closed.sqlite", [_event("id")])
     before = _tree(tmp_path)

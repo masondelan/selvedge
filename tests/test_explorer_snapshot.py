@@ -242,6 +242,8 @@ def test_source_size_and_corrupt_snapshot_fail_closed(tmp_path, monkeypatch):
     "DELETE FROM schema_migrations WHERE version=(SELECT max(version) FROM schema_migrations)",
     "INSERT INTO schema_migrations VALUES(999,'future','now')",
     "ALTER TABLE events ADD COLUMN hidden TEXT GENERATED ALWAYS AS ('x') VIRTUAL",
+    "CREATE VIEW extra AS SELECT * FROM events",
+    "CREATE TABLE extra(x)",
 ])
 def test_unsupported_schema_never_migrated(tmp_path, alter):
     snapshot = _snapshot(tmp_path / "closed.sqlite")
@@ -256,7 +258,10 @@ def test_unsupported_schema_never_migrated(tmp_path, alter):
 
 
 @requires_projection
-@pytest.mark.parametrize(("column", "value"), [("id", "NULL"), ("reasoning", "CAST(X'80' AS TEXT)")])
+@pytest.mark.parametrize(("column", "value"), [
+    ("id", "NULL"), ("reasoning", "CAST(X'80' AS TEXT)"),
+    ("timestamp", "'2026-12-01T00:00:00Z'"), ("change_type", "'unknown'"),
+])
 def test_bad_selected_identity_or_utf8_is_not_exposed(tmp_path, column, value):
     snapshot = _snapshot(tmp_path / "closed.sqlite", [_event("id")])
     with closing(sqlite3.connect(snapshot)) as conn:
@@ -348,7 +353,7 @@ def test_default_limit_and_1001_row_omission_counts(tmp_path):
     assert result["shown"] + result["omitted"] == 1001
     assert result["recorded_evidence_shown"] + result["recorded_evidence_omitted"] == 1001
     assert result["integrity"] == {
-        "status": "checked", "scope": "sqlite_structure_only", "decision_chain": "not_checked",
+        "status": "checked", "scope": "sqlite_quick_check_only", "decision_chain": "not_checked",
     }
     assert _tree(tmp_path) == before
     for invalid in (0, 1001, True):
@@ -372,4 +377,48 @@ def test_in_memory_authorizer_denies_writes_attach_and_functions(tmp_path, monke
 
     monkeypatch.setattr(explorer, "_project", probe)
     assert _read(snapshot)["shown"] == 1
+    assert _tree(tmp_path) == before
+
+
+@requires_projection
+def test_misdeclared_index_cannot_select_foreign_project(tmp_path):
+    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+        _event("local", actor="unmatched"),
+        _event("FOREIGN_SENTINEL", project="other", actor="P"),
+    ])
+    with closing(sqlite3.connect(snapshot)) as conn:
+        conn.execute("DROP INDEX IF EXISTS idx_project")
+        conn.execute("CREATE INDEX idx_project ON events(agent)")
+        conn.execute("PRAGMA writable_schema=ON")
+        conn.execute("UPDATE sqlite_master SET sql='CREATE INDEX idx_project ON events(project)' "
+                     "WHERE name='idx_project'")
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        conn.execute(f"PRAGMA schema_version={version + 1}")
+        conn.commit()
+    with closing(sqlite3.connect(snapshot)) as conn:
+        unsafe = conn.execute(
+            "SELECT id FROM events INDEXED BY idx_project WHERE project='P'"
+        ).fetchall()
+        assert unsafe == [("FOREIGN_SENTINEL",)]
+    before = _tree(tmp_path)
+    result = _read(snapshot)
+    assert [row["id"] for row in result["events"]] == ["local"]
+    assert result["total_matching"] == 1
+    assert "FOREIGN_SENTINEL" not in json.dumps(result)
+    assert _read(snapshot, "P", entities=("not-matching",))["state"] == "filtered_empty"
+    assert _read(snapshot, "unmatched")["state"] == "empty"
+    assert _tree(tmp_path) == before
+
+
+@requires_projection
+def test_independent_scope_check_rejects_bad_selection(tmp_path, monkeypatch):
+    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+        _event("FOREIGN_SENTINEL", project="other"),
+    ])
+    before = _tree(tmp_path)
+    monkeypatch.setattr(explorer, "_scope_sql", lambda *_: ("1=1", []))
+    with pytest.raises(explorer.ExplorerError) as caught:
+        _read(snapshot)
+    assert caught.value.code == "scope"
+    assert "FOREIGN_SENTINEL" not in str(caught.value)
     assert _tree(tmp_path) == before

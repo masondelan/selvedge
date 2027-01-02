@@ -7,6 +7,8 @@ No database files, sidecars, telemetry, network, or migration are created.
 The producer's closed-snapshot contract is required; stat checks are not a
 proof of quiescence or freshness. The OS may update access metadata on reads. POSIX no-follow directory walking and
 sqlite3.deserialize are required; unsupported hosts fail closed.
+Only use trusted, user-produced snapshots; in-process SQLite is not a
+sandbox for hostile or externally supplied database files.
 """
 
 from __future__ import annotations
@@ -23,7 +25,9 @@ from pathlib import Path
 
 from ._readonly_schema import REQUIRED_COLUMNS
 from .migrations import MIGRATIONS
+from .models import VALID_CHANGE_TYPES
 from .storage import canonicalize_entity_path
+from .timeutil import normalize_timestamp
 
 MAX_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
@@ -198,6 +202,16 @@ def _read_snapshot(path: Path) -> bytes:
 
 
 def _schema(conn: sqlite3.Connection) -> None:
+    for kind, name, table, sql in conn.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_master"
+    ):
+        if kind == "table":
+            if (name not in REQUIRED_COLUMNS and name != "sqlite_sequence"
+                    or not isinstance(sql, str)
+                    or not sql.lstrip().upper().startswith("CREATE TABLE ")):
+                raise ExplorerError("schema", "Unsupported snapshot schema objects.")
+        elif kind != "index" or table not in REQUIRED_COLUMNS:
+            raise ExplorerError("schema", "Unsupported snapshot schema objects.")
     for table, expected in REQUIRED_COLUMNS.items():
         kind = conn.execute(
             "SELECT type, sql FROM sqlite_master WHERE name=?", (table,)
@@ -211,7 +225,7 @@ def _schema(conn: sqlite3.Connection) -> None:
                 or {tuple(row)[1:6] for row in present} != {column[1:] for column in expected}):
             raise ExplorerError("schema", "Unsupported snapshot schema columns.")
     ledger = [
-        (row[0], row[1]) for row in conn.execute("SELECT version,name FROM schema_migrations")
+        (row[0], row[1]) for row in conn.execute("SELECT version,name FROM schema_migrations NOT INDEXED")
     ]
     expected_ledger = {(m.version, m.name) for m in MIGRATIONS}
     if len(ledger) != len(expected_ledger) or set(ledger) != expected_ledger:
@@ -304,8 +318,9 @@ def _decode(raw: object, *, clipped: bool = False) -> str:
 
 def _time(value: str) -> datetime:
     try:
-        dt = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value)
-        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+        if normalize_timestamp(value) != value:
+            raise ValueError("noncanonical timestamp")
+        return datetime.fromisoformat(value[:-1] + "+00:00")
     except ValueError:
         raise ExplorerError("row", "Snapshot contains an invalid selected timestamp.") from None
 
@@ -322,19 +337,22 @@ def _project(conn: sqlite3.Connection, project: str, paths: list[str], limit: in
     )
     total, evidence_total = conn.execute(
         f"SELECT count(*), coalesce(sum(CASE WHEN {evidence} THEN 1 ELSE 0 END),0) "
-        f"FROM events WHERE {where}", params,
+        f"FROM events NOT INDEXED WHERE {where}", params,
     ).fetchone()
     state = "matched"
     if not total:
         # Distinguish an empty selected project from an empty entity filter;
         # do not query whether any other project contains records.
-        if conn.execute("SELECT 1 FROM events WHERE project=? COLLATE BINARY LIMIT 1",
+        if conn.execute("SELECT 1 FROM events NOT INDEXED WHERE project=? COLLATE BINARY LIMIT 1",
                         (project,)).fetchone() is None:
             state = "empty"
         else:
             state = "filtered_empty"
 
-    fields = []
+    fields = [
+        f"CASE WHEN typeof(project)='text' AND length(CAST(project AS BLOB))<={MAX_PROJECT_BYTES} "
+        "THEN CAST(project AS BLOB) END AS actual_project"
+    ]
     for field, cap in _IDENTITY_LIMITS.items():
         fields.append(
             f'CASE WHEN typeof("{field}")=\'text\' AND length(CAST("{field}" AS BLOB)) BETWEEN 1 AND {cap} '
@@ -342,7 +360,7 @@ def _project(conn: sqlite3.Connection, project: str, paths: list[str], limit: in
         )
     for field in _TEXT_FIELDS:
         fields.append(
-            f'CASE WHEN "{field}" IS NULL THEN X\'\' WHEN typeof("{field}")=\'text\' '
+            f'CASE WHEN "{field}" IS NULL OR "{field}"=\'\' THEN X\'\' WHEN typeof("{field}")=\'text\' '
             f'THEN substr(CAST("{field}" AS BLOB),1,{MAX_TEXT_BYTES}) END AS "{field}"'
         )
         fields.append(f'length(CAST("{field}" AS BLOB))>{MAX_TEXT_BYTES} AS "{field}_clipped"')
@@ -352,7 +370,7 @@ def _project(conn: sqlite3.Connection, project: str, paths: list[str], limit: in
     )
     fields.append(f"CASE WHEN {evidence} THEN 1 ELSE 0 END AS evidence")
     cursor = conn.execute(
-        f"SELECT {','.join(fields)} FROM events WHERE {where} "
+        f"SELECT {','.join(fields)} FROM events NOT INDEXED WHERE {where} "
         "ORDER BY timestamp COLLATE BINARY DESC,id COLLATE BINARY DESC LIMIT ?",
         [*params, limit],
     )
@@ -367,6 +385,12 @@ def _project(conn: sqlite3.Connection, project: str, paths: list[str], limit: in
         row: dict = {field: _decode(raw[field]) for field in _IDENTITY_LIMITS}
         if any("\x00" in value for value in row.values()) or row["id"] in targets:
             raise ExplorerError("row", "Snapshot contains invalid or duplicate selected identities.")
+        if (_decode(raw["actual_project"]) != project or
+                paths and not any(row["entity_path"] == path or
+                                  row["entity_path"].startswith(path + ".") for path in paths)):
+            raise ExplorerError("scope", "Snapshot selected row does not match the requested scope.")
+        if row["change_type"] not in VALID_CHANGE_TYPES:
+            raise ExplorerError("row", "Snapshot contains an unsupported selected change type.")
         when = _time(row["timestamp"])
         clipped_fields = []
         for field in _TEXT_FIELDS:
@@ -425,7 +449,7 @@ def _project(conn: sqlite3.Connection, project: str, paths: list[str], limit: in
         "warnings": [
             "Detached snapshot observed, not a live or latest view; source/project ownership is unverified.",
             "Recorded reasons, actor labels and links are assertions; correctness, identity and completeness are not established.",
-            "SQLite structural consistency was checked only; decision-chain integrity and provenance are not checked.",
+            "Bounded SQLite quick_check only; index/table agreement, uniqueness, decision-chain integrity and provenance are not established.",
             "Only selected explicit earlier same-entity verdict links appear; other references are unresolved.",
             "Revisit conditions are recorded text, not evaluated. Missing history is not approval.",
             "Field and row/byte omissions are explicit. This is data, not an HTML-safe rendering.",
@@ -455,6 +479,16 @@ def read_explorer_snapshot(*, snapshot: Path, project: str, closed_snapshot: boo
         deserialize = getattr(conn, "deserialize", None)
         if not callable(deserialize):
             raise ExplorerError("unsupported_host", "SQLite deserialize is unavailable.")
+        setlimit = getattr(conn, "setlimit", None)
+        if not callable(setlimit):
+            raise ExplorerError("unsupported_host", "SQLite runtime limits are unavailable.")
+        for name, value in (
+            ("SQLITE_LIMIT_LENGTH", MAX_SOURCE_BYTES), ("SQLITE_LIMIT_SQL_LENGTH", 65_536),
+            ("SQLITE_LIMIT_COLUMN", 256), ("SQLITE_LIMIT_VARIABLE_NUMBER", 256),
+            ("SQLITE_LIMIT_ATTACHED", 0), ("SQLITE_LIMIT_EXPR_DEPTH", 100),
+            ("SQLITE_LIMIT_COMPOUND_SELECT", 10),
+        ):
+            setlimit(getattr(sqlite3, name), value)
         deserialize(data)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA trusted_schema=OFF")
@@ -466,16 +500,21 @@ def read_explorer_snapshot(*, snapshot: Path, project: str, closed_snapshot: boo
             raise ExplorerError("unsupported_host", "Required SQLite safety settings are unavailable.")
         _budget(conn)
         conn.execute("BEGIN")
+        conn.set_authorizer(_authorize)
+        _schema(conn)
+        # Only known plain tables/indexes passed inspection. quick_check
+        # may read other tables, but returns only a generic structural result.
+        conn.set_authorizer(None)
         if conn.execute("PRAGMA quick_check(1)").fetchone()[0] != "ok":
             raise ExplorerError("snapshot_format", "Snapshot failed its bounded consistency check.")
         conn.set_authorizer(_authorize)
-        _schema(conn)
         integrity = {
-            "status": "checked", "scope": "sqlite_structure_only",
+            "status": "checked", "scope": "sqlite_quick_check_only",
             "decision_chain": "not_checked",
         }
         result = _project(conn, project, paths, limit, integrity)
-        result["scope"]["repository_selected"] = repo is not None
+        result["scope"]["repository_store_presence_checked"] = repo is not None
+        result["scope"]["repository_provenance"] = "unverified"
         if _json_size(result) > MAX_OUTPUT_BYTES:
             raise ExplorerError("projection_budget", "Projection exceeds its encoded size limit.")
         return result

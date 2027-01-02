@@ -321,11 +321,13 @@ _CANONICAL_RUN = re.compile(
 )
 
 # The same question for one row in SQL: a date that cannot be compared as text.
+# Force calendar normalization: older SQLite may echo an impossible date with
+# no modifier. A changed day (or NULL) must take the write-order fallback.
 _ODD_DATE = (
     "(timestamp NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T"
     "[0-2][0-9]:[0-5][0-9]:[0-5][0-9].[0-9][0-9][0-9][0-9][0-9][0-9]Z' "
     "OR substr(timestamp, 12, 2) > '23' OR timestamp < '0001' "
-    "OR date(substr(timestamp, 1, 10)) IS NOT substr(timestamp, 1, 10))"
+    "OR date(substr(timestamp, 1, 10), '+0 days') IS NOT substr(timestamp, 1, 10))"
 )
 
 

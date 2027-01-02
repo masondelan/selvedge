@@ -693,21 +693,31 @@ def history(
     `[{"error": "..."}]` so the caller sees the problem.
     """
     storage = get_storage()
-    storage.record_tool_call("history", entity_path=entity_path)
-    if since:
+    error_msg = ""
+    try:
         try:
-            resolved_since = parse_time_string(since)
+            resolved_since = parse_time_string(since) if since else ""
         except ValueError as e:
-            return [{"error": str(e)}]
-    else:
-        resolved_since = ""
-    return storage.get_history(
-        since=resolved_since,
-        entity_path=entity_path,
-        project=project,
-        changeset_id=changeset_id,
-        limit=limit,
+            results = [{"error": str(e)}]
+            error_msg = "invalid_since"
+        else:
+            results = storage.get_history(
+                since=resolved_since,
+                entity_path=entity_path,
+                project=project,
+                changeset_id=changeset_id,
+                limit=limit,
+            )
+    except Exception:
+        # Do not persist exception text, which may contain local paths or data.
+        storage.record_tool_call(
+            "history", entity_path=entity_path, success=False, error_msg="lookup_failed",
+        )
+        raise
+    storage.record_tool_call(
+        "history", entity_path=entity_path, success=not error_msg, error_msg=error_msg,
     )
+    return results
 
 
 @mcp.tool(

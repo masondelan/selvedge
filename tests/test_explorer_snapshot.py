@@ -571,7 +571,9 @@ def test_render_graph_table_and_explicit_edge_use_identical_records(tmp_path):
     revision_links = [attrs for tag, attrs in parser.tags
                       if tag == "a" and "data-revision-target" in attrs]
     assert revision_links == [{"href": "#record-2", "data-revision-target": "record-2"}]
-    assert "Filters cleared to reveal linked record." in parser.inline["script"]
+    assert "Temporary exact-record exception" in document.decode()
+    assert "exceptionKey = target; applyFilter();" in parser.inline["script"]
+    assert "Filters cleared to reveal linked record." not in parser.inline["script"]
     assert b"<noscript>" in document and b"<table>" in document
 
 

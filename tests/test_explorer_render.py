@@ -7,9 +7,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from html.parser import HTMLParser
+from shutil import which
+from subprocess import run
 
 import pytest
 
+from selvedge import explorer_render
 from selvedge.explorer_render import ExplorerRenderError, render_explorer_html
 from selvedge.timeutil import normalize_timestamp
 
@@ -171,3 +174,149 @@ def test_scope_labels_use_text_not_markup_and_preserve_projection_data():
     assert b'data-reason-truncated="true"' in document
     assert b"https://bad.invalid/x" in document  # escaped recorded text only
     assert b"<img" not in document
+
+
+class SearchValues(HTMLParser):
+    """Extract the actual marked DOM values used by the browser search index."""
+
+    def __init__(self):
+        super().__init__()
+        self.record = None
+        self.active = None
+        self.buffer = []
+        self.values = {}
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        if tag == "tr" and "data-record" in attrs:
+            self.record = attrs["data-record"]
+            self.values[self.record] = []
+        if self.record is not None and "data-search-value" in attrs:
+            assert self.active is None
+            self.active = tag
+            self.buffer = []
+
+    def handle_data(self, data):
+        if self.active is not None:
+            self.buffer.append(data)
+
+    def handle_endtag(self, tag):
+        if self.active == tag:
+            self.values[self.record].append("".join(self.buffer))
+            self.active = None
+        if tag == "tr":
+            self.record = None
+
+
+def test_search_index_is_actual_recorded_values_only():
+    rows = [_row(3), _row(2), _row(1)]
+    rows[1]["reasoning"] = "Evidence content unavailable here"
+    rows[0]["reasoning"] = "split"
+    rows[0]["constraint"] = "phrase"
+    document = render_explorer_html(_projection(rows, []))
+    parser = SearchValues()
+    parser.feed(document.decode())
+    assert list(parser.values) == ["0", "1", "2"]
+    query = "evidence content unavailable here"
+    assert [key for key, values in parser.values.items()
+            if any(query in value.lower() for value in values)] == ["1"]
+    assert all("Decision chain not checked." not in value for values in parser.values.values() for value in values)
+    assert all("Not recorded" not in value for values in parser.values.values() for value in values)
+    assert all("split phrase" not in value for value in parser.values["0"])
+    assert any(value == "event-3" for value in parser.values["0"])
+    assert any(value == "modify" for value in parser.values["0"])
+    assert any(value == "synthetic agent" for value in parser.values["0"])
+    assert any(value == "2027-01-01" for value in parser.values["0"])
+    # With no recorded match, the same caveat can still be visible as UI text
+    # without becoming part of the actual search-value index.
+    rows[1]["reasoning"] = "Other recorded reason"
+    clean_parser = SearchValues()
+    clean_parser.feed(render_explorer_html(_projection(rows, [])).decode())
+    assert not any(query in value.lower() for values in clean_parser.values.values() for value in values)
+
+
+def test_comparison_fields_labels_and_exact_exception_markup():
+    older = _row(1, "reject")
+    older["reasoning"] = "Original recorded reason"
+    older["truncated_fields"] = ["reasoning", "constraint"]
+    newer = _row(2, "supersede", revision="selected_explicit")
+    newer["reasoning"] = "Later recorded reason"
+    newer["stale_when"] = ""
+    projection = _projection([newer, older], [
+        {"from": "event-2", "to": "event-1", "kind": "recorded_supersession"},
+    ])
+    document = render_explorer_html(projection)
+    tags = _parse(document)
+    ids = {a["id"]: a for _, a in tags if "id" in a}
+    assert "hidden" in ids["exception-panel"]
+    assert ids["dismiss-exception"]["type"] == "button"
+    assert "disabled" in ids["match-prev"] and "disabled" in ids["match-next"]
+    assert ids["match-position"]["role"] == "status"
+    assert ids["applied-filters"]["id"] == "applied-filters"
+    assert b"Applied filters unchanged" in document
+    assert b"reject \xc2\xb7 2026-12-26T01:01:00.000000Z \xc2\xb7 ID" in document
+    assert b"supersede \xc2\xb7 2026-12-26T01:02:00.000000Z \xc2\xb7 ID" in document
+    fields = [attrs for tag, attrs in tags if tag == "p" and "data-field" in attrs]
+    by_key = {key: [a for a in fields if a["data-field"] == key] for key in
+              ("reasoning", "constraint", "stale_when", "expires_when", "revisit_after", "record_id", "timestamp")}
+    assert all(len(items) == 2 for items in by_key.values())
+    assert [a["data-clipped"] for a in by_key["reasoning"]] == ["false", "true"]
+    assert [a["data-clipped"] for a in by_key["constraint"]] == ["false", "true"]
+    assert [a["data-missing"] for a in by_key["stale_when"]] == ["true", "false"]
+    assert all(a["data-missing"] == "true" and "data-search-value" not in a for a in by_key["expires_when"])
+
+
+def test_exact_javascript_search_navigation_and_exception_policy():
+    """Run actual pure browser policy in Node when the dev runtime is present.
+
+    This is not a browser, DOM, keyboard, or accessibility acceptance test.
+    The product HTML requires no Node installation or runtime dependency.
+    """
+    node = which("node")
+    if node is None:
+        pytest.skip("optional JavaScript dev runtime not installed")
+    policy = explorer_render._SCRIPT.split("// BEGIN pure search and exception policy", 1)[1].split(
+        "// END pure search and exception policy", 1
+    )[0]
+    controls = r"""
+const assert = require("node:assert/strict");
+const records = [
+ {key:"0",category:"revision",entity:"0",values:["tsv accepted","split","phrase"]},
+ {key:"1",category:"negative",entity:"0",values:["csv default","evidence content unavailable here"]},
+ {key:"2",category:"other",entity:"1",values:["tsv supported"]},
+ {key:"3",category:"negative",entity:"0",values:["tsv rejected"]}
+];
+const filters = {query:"tsv",category:"negative",entity:"0",hide:true};
+const state = filterRecords(records,filters.query,filters.category,filters.entity,filters.hide);
+assert.deepEqual([...state.baseVisible],["3"]);
+assert.deepEqual(state.matchKeys,["3"]);
+assert.deepEqual([...state.matching],["3"]);
+const reveal = visibleWithException(state.baseVisible,"1");
+assert.deepEqual([...reveal.visible],["3","1"]);
+assert.equal(reveal.exception,"1");
+assert.deepEqual([...state.baseVisible],["3"]);
+assert.deepEqual(state.matchKeys,["3"]); // exception is not a match
+const replace = visibleWithException(state.baseVisible,"0");
+assert.deepEqual([...replace.visible],["3","0"]); // one exact exception, not cumulative
+assert.deepEqual([...visibleWithException(state.baseVisible,null).visible],["3"]); // dismiss
+assert.equal(visibleWithException(state.baseVisible,"3").exception,null); // no longer necessary
+assert.deepEqual(filters,{query:"tsv",category:"negative",entity:"0",hide:true});
+assert.deepEqual(filterRecords(records,"evidence content unavailable here","all","all",false).matchKeys,["1"]);
+assert.deepEqual(filterRecords(records.slice(0,1),"evidence content unavailable here","all","all",false).matchKeys,[]);
+assert.deepEqual(filterRecords(records,"split phrase","all","all",false).matchKeys,[]);
+assert.deepEqual(filterRecords(records,"","all","all",true).matchKeys,[]);
+assert.deepEqual([...filterRecords(records,"tsv","all","all",false).baseVisible],["0","1","2","3"]);
+assert.deepEqual([...filterRecords(records,"tsv","all","all",true).baseVisible],["0","2","3"]);
+assert.equal(nextMatchKey([],null,1),null);
+assert.equal(nextMatchKey([],null,-1),null);
+assert.equal(nextMatchKey(["3"],null,1),"3");
+assert.equal(nextMatchKey(["3"],"3",-1),"3");
+assert.equal(nextMatchKey(["0","2","3"],null,1),"0");
+assert.equal(nextMatchKey(["0","2","3"],null,-1),"3");
+assert.equal(nextMatchKey(["0","2","3"],"3",1),"0");
+assert.equal(nextMatchKey(["0","2","3"],"0",-1),"3");
+assert.equal(nextMatchKey(["0","2","3"],"2",1),"3");
+assert.equal(nextMatchKey(["0","2","3"],"2",-1),"0");
+"""
+    result = run([node, "-e", policy + controls], capture_output=True, text=True, timeout=15, check=False)
+    assert result.returncode == 0, (result.stdout, result.stderr)

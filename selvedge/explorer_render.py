@@ -47,6 +47,15 @@ h1,h2,h3,p{margin:0}h1{font-size:18px;font-weight:650;letter-spacing:-.025em}h2{
 @media(max-width:900px){.enhanced .workspace{grid-template-columns:minmax(0,1fr) minmax(280px,42%)}.sidebar{grid-column:1/-1;border-right:0;border-bottom:1px solid var(--border);padding:10px 16px;display:grid;grid-template-columns:1fr 1fr;gap:10px}.sidebar h2,.sidebar hr,.sidebar .small{display:none}.sidebar-filters,.entity-list{min-width:0;display:flex;overflow:auto;max-height:none;gap:4px}.sidebar-item{width:auto;min-width:100px;flex-shrink:0}.topbar{padding:12px 16px;gap:10px}.topbar .bar-divider{display:none}.center{padding:20px 14px}.inspector{padding:20px 14px}}
 @media(max-width:620px){.enhanced .workspace{display:flex;flex-direction:column}.workspace>*{width:100%;min-width:0}.sidebar{display:block}.entity-list{padding-top:6px}.inspector{position:static;max-height:none;overflow:visible;border-left:0;border-top:1px solid var(--border);padding:20px 16px}.section-heading{display:block}.view-switch{margin-top:12px}.topbar{gap:12px}.top-project{flex-basis:100%;order:4}.status-badge{white-space:normal}.center{padding:16px 12px}.controls{gap:8px}.controls>div{min-width:0}.search-control{flex-basis:100%!important}.check-control{margin-top:4px!important}.canvas svg{height:340px}thead th:nth-child(1){width:78px}thead th:nth-child(2){width:72px}th,td{padding:11px 7px}.record-preview{font-size:11px}.record-select{font-size:13px}}
 @media print{body{color:#111;background:#fff}.enhanced .workspace{display:block}.sidebar,.inspector,.controls,.view-switch,#topology-panel{display:none!important}.topbar,.table-wrap,thead{background:#fff;color:#111}.enhanced .row-detail,.enhanced .full-date,#trace-panel{display:block!important}tr[hidden]{display:table-row!important}*{color:#111!important}}
+
+/* Dense bounded search navigation and record comparison, shared across views. */
+.search-control input{width:100%}.search-control #search-help{margin-top:5px;line-height:1.4}.match-nav{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:7px}.match-nav button{min-width:44px}.match-nav span{color:var(--muted)}#applied-filters{margin:4px 0 8px;overflow-wrap:anywhere}
+.exception-panel{border:1px solid #a98c58;border-left:3px solid #d8b778;border-radius:6px;background:#242521;color:#f3e6c7;padding:10px 12px;margin:10px 0}.exception-panel p{margin:4px 0}.exception-panel button{margin-top:6px}.row-exception{display:inline-block;max-width:100%;font-size:11px;color:#f3e6c7;border:1px solid #a98c58;padding:2px 6px;border-radius:4px;margin:0 0 4px;overflow-wrap:anywhere}.enhanced tr.exception>.date-cell{box-shadow:inset 3px 0 #d8b778}.node.exception rect{stroke:#d8b778;stroke-dasharray:5 3}.node.exception.selected rect{stroke:#d9dfff}
+.enhanced .table-wrap{max-height:64vh;overflow:auto}.enhanced .table-wrap thead{position:sticky;top:0;z-index:1}
+.comparison{border:1px solid var(--border);border-radius:7px;padding:12px;margin:10px 0 14px;background:#101720}.comparison>h3{font-size:15px;color:var(--text)}.comparison>p{margin:5px 0 12px}.compare-field{border-top:1px solid var(--border);padding:12px 0 0;margin-top:12px}.compare-field>h4,.compare-item>h4{margin:0 0 7px;font-size:12px;color:var(--text)}.compare-item h5{margin:0 0 6px;font-size:11px;font-weight:600;color:var(--muted)}.compare-pair{display:grid;grid-template-columns:minmax(0,1fr);gap:7px}.compare-item{min-width:0;background:#151d28;border:1px solid var(--border);border-radius:5px;padding:9px;overflow-wrap:anywhere}.compare-item p{font-size:12px;white-space:pre-wrap;margin:4px 0}.compare-item .reason{font:12px/1.55 system-ui,sans-serif;color:var(--text)}.compare-item .warning{margin:6px 0;font-size:11px;padding:5px 7px}.compare-item p[data-missing=true]{color:var(--muted)}.comparison .small{font-size:11px}
+@media(min-width:1350px){.compare-pair{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}
+@media(max-width:620px){.enhanced .table-wrap{max-height:56vh}.comparison{padding:10px}}
+@media print{.enhanced .table-wrap{max-height:none;overflow:visible}.exception-panel,.match-nav{display:none!important}}
 """
 
 _SCRIPT = """
@@ -59,8 +68,40 @@ const labels = Array.from(document.querySelectorAll(".edge-label[data-source][da
 const search = byId("search"), kind = byId("kind"), entity = byId("entity");
 const hide = byId("hide-nonmatches"), status = byId("filter-status");
 const graph = byId("graph"), canvas = byId("canvas");
-const textIndex = rows.map(row => row.textContent.toLocaleLowerCase());
-let selected = null, visible = new Set(), matching = new Set(), topology = false, focused = false;
+const textIndex = rows.map(row => Array.from(row.querySelectorAll("[data-search-value]"),
+  item => item.textContent.toLocaleLowerCase()));
+// BEGIN pure search and exception policy
+function filterRecords(records, query, category, entityKey, hideNonmatches) {
+  const baseVisible = new Set(), matching = new Set(), matchKeys = [];
+  for (const record of records) {
+    const match = !!query && record.values.some(value => value.includes(query));
+    const scope = (category === "all" || record.category === category) &&
+      (entityKey === "all" || record.entity === entityKey);
+    if (scope && match) {matching.add(record.key); matchKeys.push(record.key);}
+    if (scope && (!hideNonmatches || !query || match)) baseVisible.add(record.key);
+  }
+  return {baseVisible,matching,matchKeys};
+}
+function nextMatchKey(keys,selectedKey,direction) {
+  if (keys.length === 0) return null;
+  const current = keys.indexOf(selectedKey);
+  const index = current < 0 ? (direction > 0 ? 0 : keys.length-1) :
+    (current + direction + keys.length) % keys.length;
+  return keys[index];
+}
+function visibleWithException(base,previous) {
+  const exception = previous !== null && base.has(previous) ? null : previous;
+  const visible = new Set(base);
+  if (exception !== null) visible.add(exception);
+  return {visible,exception};
+}
+// END pure search and exception policy
+const filterRecordsData = rows.map((row,i) => ({
+  key:row.dataset.record,category:row.dataset.category,entity:row.dataset.entity,values:textIndex[i]
+}));
+const entityNames = new Map(rows.map(row => [row.dataset.entity, row.querySelector(".record-entity").textContent]));
+let selected = null, visible = new Set(), baseVisible = new Set(), matching = new Set();
+let matchKeys = [], exceptionKey = null, topology = false, focused = false, lastInspectorSignature = "";
 let bounds = graph ? graph.getAttribute("viewBox").split(" ").map(Number) : [0,0,960,450];
 let view = [...bounds], fitScale = bounds[2], drag = null;
 const neighbors = new Map();
@@ -87,6 +128,7 @@ function paintGraph() {
     node.toggleAttribute("hidden", !display);
     if (display) {shown.add(key); shownEntities.add(node.dataset.entity);}
     node.classList.toggle("selected", key === selected);
+    node.classList.toggle("exception", key === exceptionKey);
     node.classList.toggle("match", search.value.trim() !== "" && matching.has(key));
     const anchor = node.querySelector("a");
     if (anchor) {
@@ -101,11 +143,73 @@ function paintGraph() {
   }
   byId("center-selected").disabled = selected === null || !shown.has(selected);
   byId("focus-lineage").disabled = selected === null || !graph;
-  byId("graph-status").textContent = shown.size + " of " + visible.size +
-    " filtered records in topology" + (focused ? " (explicit selected lineage only)." : ".");
+  const normalShown = shown.size - (exceptionKey !== null && shown.has(exceptionKey) ? 1 : 0);
+  byId("graph-status").textContent = normalShown + " of " + baseVisible.size +
+    " normally filtered records in topology" + (focused ? " (explicit selected lineage only)" : "") +
+    (exceptionKey === null ? "." : shown.has(exceptionKey) ? " · 1 temporary exact-record exception shown." :
+      " · Temporary exception hidden by lineage focus.");
+}
+const comparisonFields = [
+  ["reasoning","Rationale"], ["constraint","Constraint"], ["stale_when","Review condition"],
+  ["revisit_after","Revisit after"], ["expires_when","Expiry condition"]
+];
+function fieldOf(row, name) { return row.querySelector("[data-field=" + name + "]"); }
+function element(tag, text, className="") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+function comparisonDetail(older, newer, target) {
+  const section = element("section", "", "comparison");
+  section.append(element("h3", "Compare recorded decisions"), element("p", "Recorded only · Not independently verified", "small muted"));
+  const headers = element("div", "", "compare-pair");
+  for (const [record, label] of [[older, "Earlier recorded negative"], [newer, "Later recorded supersession"]]) {
+    const box = element("section", "", "compare-item");
+    box.append(element("h4", label), element("p", record.querySelector(".kind").textContent, "small"));
+    for (const [key, prefix] of [["record_id","ID: "],["timestamp","Recorded: "]]) {
+      const value = fieldOf(record, key);
+      const line = element("p", prefix, "small muted");
+      if (value) line.append(value.querySelector("bdi").cloneNode(true));
+      box.appendChild(line);
+    }
+    headers.appendChild(box);
+  }
+  section.appendChild(headers);
+  if (older.hidden) {
+    const note = element("p", "Linked record hidden by applied filters. ", "warning");
+    note.appendChild(target.cloneNode(true)); section.appendChild(note);
+  } else if (older.dataset.record === exceptionKey) {
+    section.appendChild(element("p", "Earlier record temporarily revealed; applied filters unchanged.", "warning"));
+  }
+  for (const [key, label] of comparisonFields) {
+    const group = element("section", "", "compare-field");
+    group.appendChild(element("h4", label));
+    const pair = element("div", "", "compare-pair");
+    for (const [record, title] of [[older,"Earlier recorded"], [newer,"Later recorded"]]) {
+      const box = element("section", "", "compare-item");
+      const original = fieldOf(record,key);
+      box.appendChild(element("h5", title));
+      if (original) {
+        box.appendChild(original.cloneNode(true));
+        if (original.dataset.clipped === "true") box.appendChild(element("p", "Truncated in this projection.", "warning small"));
+        // The native value displays its explicit "Not recorded" or unavailable fallback.
+      } else box.appendChild(element("p", "Field unavailable in this projection.", "small muted"));
+      pair.appendChild(box);
+    }
+    group.appendChild(pair); section.appendChild(group);
+  }
+  return section;
 }
 function updateInspector() {
   const row = selected === null ? null : rows[Number(selected)];
+  const detail = row ? row.querySelector(".row-detail") : null;
+  const target = detail ? detail.querySelector("a[data-revision-target]") : null;
+  const older = target ? byId(target.dataset.revisionTarget) : null;
+  const signature = [selected,exceptionKey,selected === null ? false : visible.has(selected),
+    older ? older.hidden : false].join("|");
+  if (signature === lastInspectorSignature) return;
+  lastInspectorSignature = signature;
   const title = byId("inspector-title");
   if (row) title.replaceChildren(row.querySelector(".record-entity").cloneNode(true));
   else title.textContent = "No record selected";
@@ -116,33 +220,13 @@ function updateInspector() {
     byId("selected-filter").hidden = true; byId("view-trace").disabled = true; byId("selection-state").textContent = "No selection";
     return;
   }
-  const detail = row.querySelector(".row-detail");
   const fragment = document.createDocumentFragment();
+  if (older) fragment.appendChild(comparisonDetail(older,row,target));
+  const skipFields = new Set(["record_id","timestamp",...comparisonFields.map(pair => pair[0])]);
   for (const child of detail.children) {
-    if (child.querySelector("[data-field=reasoning]")) {
-      const target = detail.querySelector("a[data-revision-target]");
-      if (target) {
-        const source = byId(target.dataset.revisionTarget);
-        const original = source && source.querySelector("[data-field=reasoning]");
-        if (original) {
-          const box = document.createElement("section"), h = document.createElement("h3");
-          box.className = "field"; h.textContent = "Original recorded negative reason";
-          box.append(h, original.cloneNode(true));
-          if (source.dataset.reasonTruncated === "true") {
-            const caution = document.createElement("p"); caution.className = "warning";
-            caution.textContent = "Original reason is truncated in this projection."; box.appendChild(caution);
-          }
-          if (source.hidden) {
-            const note = document.createElement("p"), revealLink = target.cloneNode(true);
-            note.className = "warning"; note.append("Linked record hidden by filter. ", revealLink); box.appendChild(note);
-          }
-          fragment.appendChild(box);
-        }
-      }
-      const copy = child.cloneNode(true);
-      if (row.dataset.category === "revision") copy.querySelector("h3").textContent = "Later recorded rationale";
-      fragment.appendChild(copy);
-    } else fragment.appendChild(child.cloneNode(true));
+    const value = child.querySelector("[data-field]");
+    if (older && value && skipFields.has(value.dataset.field)) continue;
+    fragment.appendChild(child.cloneNode(true));
   }
   content.appendChild(fragment);
   byId("view-trace").disabled = false;
@@ -150,44 +234,70 @@ function updateInspector() {
     " • Not independently verified";
   byId("selected-filter").hidden = visible.has(selected);
 }
+function syncMatchPosition() {
+  const i = matchKeys.indexOf(selected);
+  byId("match-position").textContent = (i < 0 ? 0 : i+1) + " of " + matchKeys.length +
+    " matches" + (i < 0 && matchKeys.length ? " · no match selected" : "");
+  for (const id of ["match-prev","match-next"]) byId(id).disabled = matchKeys.length === 0;
+}
 function select(key, moveFocus=false) {
   if (!rows[Number(key)] || rows[Number(key)].dataset.record !== key) return;
-  selected = key;
-  for (const row of rows) {
-    const on = row.dataset.record === key, link = row.querySelector(".record-select");
-    row.classList.toggle("selected", on);
-    if (on) link.setAttribute("aria-current", "true"); else link.removeAttribute("aria-current");
+  const previous = selected === null ? null : rows[Number(selected)];
+  if (previous) {
+    previous.classList.remove("selected"); previous.querySelector(".record-select").removeAttribute("aria-current");
   }
-  updateInspector(); paintGraph();
+  selected = key;
+  const row = rows[Number(key)];
+  row.classList.add("selected"); row.querySelector(".record-select").setAttribute("aria-current","true");
+  syncMatchPosition(); updateInspector(); paintGraph();
   if (moveFocus) byId("inspector-title").focus({preventScroll:false});
 }
 function applyFilter() {
   const query = search.value.trim().toLocaleLowerCase();
-  visible = new Set(); matching = new Set();
+  ({baseVisible,matching,matchKeys} = filterRecords(filterRecordsData,query,kind.value,entity.value,hide.checked));
+  const result = visibleWithException(baseVisible,exceptionKey);
+  visible = result.visible; exceptionKey = result.exception;
   for (const row of rows) {
     const key = row.dataset.record;
-    const match = !query || textIndex[Number(key)].includes(query);
-    const scope = (kind.value === "all" || row.dataset.category === kind.value) &&
-      (entity.value === "all" || row.dataset.entity === entity.value);
-    row.hidden = !scope || (hide.checked && !match);
-    if (scope && match) matching.add(key);
-    if (!row.hidden) visible.add(key);
-    row.classList.toggle("match", !!query && match);
-    row.classList.toggle("dim", !!query && !match);
+    row.hidden = !visible.has(key);
+    row.classList.toggle("match", matching.has(key));
+    row.classList.toggle("dim", !!query && !matching.has(key));
+    row.classList.toggle("exception", key === exceptionKey);
+    row.querySelector(".row-exception").hidden = key !== exceptionKey;
   }
-  status.textContent = visible.size + " of " + rows.length + " projected records shown" +
-    (query ? " • " + matching.size + " search matches." : ".");
-  byId("empty-filter").hidden = visible.size > 0 || rows.length === 0;
+  const categoryNames = {all:"All events",negative:"Negative",revision:"Supersession",other:"Other"};
+  const entityName = entity.value === "all" ? "All projected entities" : entityNames.get(entity.value);
+  byId("applied-filters").textContent = "Category: " + categoryNames[kind.value] +
+    " · Entity: " + entityName + " · Search: " + (query ? "“" + search.value.trim() + "” (" +
+      (hide.checked ? "Hide nonmatches" : "Highlight only") + ")" : hide.checked ? "None (hide nonmatches on)" : "None");
+  status.textContent = baseVisible.size + " of " + rows.length + " projected records match applied filters" +
+    (query ? " · " + matching.size + " search matches" : "") +
+    (exceptionKey === null ? "." : " · +1 temporary exact-record exception (not a filter match).");
+  const exceptionPanel = byId("exception-panel"), exceptionText = byId("exception-record");
+  exceptionPanel.hidden = exceptionKey === null;
+  exceptionText.replaceChildren();
+  if (exceptionKey !== null) {
+    const row = rows[Number(exceptionKey)];
+    exceptionText.append(fieldOf(row,"record_id").querySelector("bdi").cloneNode(true), " · ",
+      row.querySelector(".kind").textContent, " · ", fieldOf(row,"timestamp").querySelector("bdi").cloneNode(true));
+  }
+  byId("empty-filter").hidden = baseVisible.size > 0 || rows.length === 0;
   for (const button of document.querySelectorAll("button[data-category-filter]"))
     button.setAttribute("aria-pressed", String(button.dataset.categoryFilter === kind.value));
   for (const button of document.querySelectorAll("button[data-entity-filter]"))
     button.setAttribute("aria-pressed", String(button.dataset.entityFilter === entity.value));
-  paintGraph();
-  if (selected !== null) updateInspector();
+  syncMatchPosition(); paintGraph(); updateInspector();
 }
 function resetFilters() {
-  search.value = ""; kind.value = "all"; entity.value = "all"; hide.checked = false;
+  search.value = ""; kind.value = "all"; entity.value = "all"; hide.checked = false; exceptionKey = null;
   focused = false; byId("focus-lineage").setAttribute("aria-pressed", "false"); applyFilter();
+}
+function navigateMatch(direction) {
+  const key = nextMatchKey(matchKeys,selected,direction);
+  if (key === null) return;
+  select(key,false);
+  if (topology) centerNode(key,true);
+  else rows[Number(key)].scrollIntoView({block:"nearest"});
 }
 function switchView(next) {
   topology = next;
@@ -202,11 +312,8 @@ function switchView(next) {
   }
 }
 function reveal(target, moveFocus) {
-  if (!rows[Number(target)]) return;
-  if (!visible.has(target)) {
-    resetFilters();
-    status.textContent = "Filters cleared to reveal linked record. " + status.textContent;
-  }
+  if (!rows[Number(target)] || rows[Number(target)].dataset.record !== target) return;
+  if (!baseVisible.has(target)) { exceptionKey = target; applyFilter(); }
   select(target, false);
   if (topology) {
     paintGraph(); centerNode(target);
@@ -253,6 +360,13 @@ function centerNode(key, force=false) {
 }
 for (const control of [search, kind, entity, hide]) control.addEventListener(control === search ? "input" : "change", applyFilter);
 byId("clear").addEventListener("click", () => {resetFilters(); search.focus();});
+byId("dismiss-exception").addEventListener("click", () => {exceptionKey = null; applyFilter(); search.focus();});
+byId("match-prev").addEventListener("click", () => navigateMatch(-1));
+byId("match-next").addEventListener("click", () => navigateMatch(1));
+search.addEventListener("keydown", event => {
+  if (event.key !== "Enter" || event.isComposing) return;
+  event.preventDefault(); navigateMatch(event.shiftKey ? -1 : 1);
+});
 byId("trace-button").addEventListener("click", () => switchView(false));
 byId("topology-button").addEventListener("click", () => switchView(true));
 byId("view-trace").addEventListener("click", () => {
@@ -570,9 +684,21 @@ def _graph(events: list[dict], links: list[dict], indices: dict[str, int], entit
     return "".join(parts)
 
 
-def _field(label: str, value: str, *, reason: bool = False) -> str:
-    attr = ' class="reason" data-field="reasoning"' if reason else ""
-    return f'<section class="field"><h3>{label}</h3><p{attr}>{_bdi(value)}</p></section>'
+def _field(label: str, key: str, value: str, *, clipped: bool = False) -> str:
+    reason = ' class="reason"' if key == "reasoning" else ""
+    search = ' data-search-value="true"' if value else ""
+    fallback = ("Value unavailable in this projection." if clipped else
+                "No reason recorded." if key == "reasoning" else "Not recorded")
+    return (
+        f'<section class="field"><h3>{label}</h3><p{reason} data-field="{key}"'
+        f' data-missing="{"false" if value else "true"}" data-clipped="{"true" if clipped else "false"}"'
+        f'{search}>{_bdi(value or fallback)}</p></section>'
+    )
+
+
+def _target_label(row: dict) -> str:
+    """Only label exact in-projection relationships; never show unavailable IDs."""
+    return f'{_display(row["change_type"])} · {_display(row["timestamp"])} · ID {_bdi(row["id"])}'
 
 
 def _table(events: list[dict], links: list[dict], indices: dict[str, int], entities: dict[str, int]) -> str:
@@ -588,31 +714,33 @@ def _table(events: list[dict], links: list[dict], indices: dict[str, int], entit
     ]
     for i, row in enumerate(events):
         category = _category(row)
+        clipped = row["truncated_fields"]
         detail = [
-            _field("Record ID", row["id"]),
-            _field("Entity", row["entity_path"]),
-            _field("Recorded at", row["timestamp"]),
-            _field("Recorded actor", row["agent"] or "Not recorded"),
-            _field("Recorded rationale", row["reasoning"] or "No reason recorded.", reason=True),
+            _field("Record ID", "record_id", row["id"]),
+            _field("Entity", "entity_path", row["entity_path"]),
+            _field("Recorded at", "timestamp", row["timestamp"]),
+            _field("Recorded actor", "agent", row["agent"], clipped="agent" in clipped),
+            _field("Recorded rationale", "reasoning", row["reasoning"], clipped="reasoning" in clipped),
         ]
         for field, label in (("constraint", "Constraint"), ("stale_when", "Review condition"),
                              ("expires_when", "Expiry condition"), ("revisit_after", "Revisit after")):
-            detail.append(_field(label, row[field] or "Not recorded"))
-        clipped = row["truncated_fields"]
+            detail.append(_field(label, field, row[field], clipped=field in clipped))
         if clipped:
             detail.append(f'<p class="warning">Truncated fields: {_display(", ".join(clipped))}.</p>')
         target = revisions.get(row["id"])
         relationships = []
         if target is not None:
             relationships.append(f'<li><a href="#record-{target}" data-revision-target="record-{target}">'
-                                 f'Recorded supersession: supersedes record {target + 1}</a></li>')
+                                 f'Recorded supersession: supersedes record {target + 1} · '
+                                 f'{_target_label(events[target])}</a></li>')
         elif row["revision_reference"] == "unresolved":
             relationships.append('<li>Unresolved reference: target unavailable in this projection.</li>')
         else:
             relationships.append('<li>No explicit selected revision.</li>')
         for successor in successors.get(i, []):
             relationships.append(f'<li><a href="#record-{successor}" data-backlink-target="record-{successor}">'
-                                 f'Superseded by record {successor + 1} (recorded link)</a></li>')
+                                 f'Superseded by record {successor + 1} (recorded link) · '
+                                 f'{_target_label(events[successor])}</a></li>')
         detail.append('<section class="field"><h3>Explicit relationships</h3><ul>'
                       + "".join(relationships) + '</ul></section>')
         evidence = "Present" if row["recorded_evidence"] else "Not recorded"
@@ -627,9 +755,10 @@ def _table(events: list[dict], links: list[dict], indices: dict[str, int], entit
             f'data-reason-truncated="{"true" if "reasoning" in clipped else "false"}">'
             f'<td class="date-cell"><time>{timestamp[:10]}</time>'
             f'<span class="full-date">{timestamp[10:]}</span></td>'
-            f'<td><span class="kind {category}">{_display(row["change_type"])}</span></td>'
+            f'<td><span class="kind {category}" data-search-value="true">{_display(row["change_type"])}</span></td>'
             f'<th scope="row"><a class="record-select" href="#record-{i}" data-select-record="{i}">'
             f'<span class="record-entity">{_bdi(row["entity_path"])}</span></a>'
+            '<span class="row-exception" hidden>Temporary exact-record exception</span>'
             f'<p class="record-preview">{_bdi(preview or "No reason recorded.")}</p>'
             f'<div class="row-detail">{"".join(detail)}</div></th></tr>'
         )
@@ -705,19 +834,32 @@ def render_explorer_html(projection: dict) -> bytes:
         '<button id="topology-button" type="button" aria-pressed="false">Topology</button></div></div>'
         '<section id="controls" class="controls" aria-label="Filter projected records" hidden>'
         '<div class="search-control"><label for="search">Find in records</label>'
-        '<input id="search" type="search" maxlength="256" placeholder="Reason, entity, ID…"></div>'
+        '<input id="search" type="search" maxlength="256" placeholder="Reason, entity, ID…" '
+        'aria-describedby="search-help" aria-controls="trace-panel topology-panel">'
+        '<p id="search-help" class="small muted">Search recorded ID, entity, kind, actor, time, rationale and conditions.</p>'
+        '<div class="match-nav" aria-label="Search match navigation">'
+        '<button id="match-prev" type="button" aria-label="Previous search match" disabled>Prev</button>'
+        '<button id="match-next" type="button" aria-label="Next search match" disabled>Next</button>'
+        '<span id="match-position" class="small" role="status" aria-live="polite">0 of 0 matches</span></div></div>'
         '<div><label for="kind">Event category</label><select id="kind">'
         '<option value="all">All events</option><option value="negative">Negative</option>'
         '<option value="revision">Supersession</option><option value="other">Other</option></select></div>'
         f'<div><label for="entity">Entity</label><select id="entity"><option value="all">All</option>{options}</select></div>'
         '<label class="check-control"><input id="hide-nonmatches" type="checkbox">Hide nonmatches</label>'
         '<button id="clear" type="button">Clear</button></section>'
+        '<p id="applied-filters" class="small muted"></p>'
         '<div class="results-summary">'
         f'<p id="filter-status" role="status" aria-live="polite">{len(events)} projected records.</p>'
         f'<p>{projection["shown"]} shown / {projection["total_matching"]} matching · '
         f'{projection["omitted"]} omitted</p></div>'
         f'<p class="small muted">{state_text} · Capture time unknown · Verification not run.</p>'
-        '<p class="empty" id="empty-filter" hidden>No matching record in this scope. Missing history is not approval.</p>'
+        '<div id="exception-panel" class="exception-panel" hidden>'
+        '<strong>Temporary exact-record exception</strong>'
+        '<p id="exception-record"></p><p class="small">Applied filters unchanged. '
+        'Only this projected record is temporarily revealed.</p>'
+        '<button id="dismiss-exception" type="button">Dismiss exception</button></div>'
+        '<p class="empty" id="empty-filter" hidden>No matching record under applied filters. '
+        'Missing history is not approval.</p>'
         '<noscript><p class="warning">Interactive views are unavailable without JavaScript. '
         'All projected records and explicit native links remain available below.</p></noscript>'
         '<div id="trace-panel" aria-label="Evidence Trace">'
@@ -765,7 +907,7 @@ def render_explorer_html(projection: dict) -> bytes:
         '<p id="selection-state" class="inspector-status">No selection</p></div></div>'
         '<button id="view-trace" type="button">Back to selected record</button>'
         '<div id="selected-filter" class="warning" hidden>Selected record hidden by a filter in this projection. '
-        '<button id="reveal-selected" type="button">Reveal record</button></div>'
+        '<button id="reveal-selected" type="button">Temporarily reveal record</button></div>'
         '<div id="inspector-content"></div><p class="scope-info">Recorded data only · '
         'Verification not run · Repository provenance unverified</p></aside>'
         f'</main><script>{_SCRIPT}</script></body></html>'

@@ -320,3 +320,87 @@ assert.equal(nextMatchKey(["0","2","3"],"2",-1),"0");
 """
     result = run([node, "-e", policy + controls], capture_output=True, text=True, timeout=15, check=False)
     assert result.returncode == 0, (result.stdout, result.stderr)
+
+
+def test_exact_javascript_topology_camera_policy():
+    """Exercise actual camera and switch source; synthetic geometry, not a browser."""
+    node = which("node")
+    if node is None:
+        pytest.skip("optional JavaScript dev runtime not installed")
+    script = explorer_render._SCRIPT
+    policy = script.split("// BEGIN pure topology camera policy", 1)[1].split(
+        "// END pure topology camera policy", 1
+    )[0]
+    methods = "function viewport() {" + script.split("function viewport() {", 1)[1].split(
+        "for (const control of [search, kind, entity, hide])", 1
+    )[0]
+    switch = "function switchView(next) {" + script.split("function switchView(next) {", 1)[1].split(
+        "function reveal(", 1
+    )[0]
+    controls = r"""
+const assert = require("node:assert/strict");
+const near = (a,b) => assert.ok(Math.abs(a-b) < 1e-6, a+" vs "+b);
+const aspect = (v,s) => near(v[2]/v[3],s[0]/s[1]);
+const inside = (v,c) => c[0] >= v[0]-1e-6 && c[1] >= v[1]-1e-6 &&
+    c[0]+c[2] <= v[0]+v[2]+1e-6 && c[1]+c[3] <= v[1]+v[3]+1e-6;
+const layouts = [
+  {world:[0,0,580,166040],card:[38,82+166*999,192,92]},
+  {world:[0,0,300040,330],card:[38+300*999,82,192,92]},
+  {world:[0,0,580,330],card:[38,82,192,92]}
+];
+for (const size of [[364,340],[440,480],[620,550]]) {
+  for (const {world,card} of layouts) {
+    const fit = cameraFit(world,size,world);
+    aspect(fit,size); assert.ok(inside(fit,world));
+    const focused = cameraFocus(world,size,fit,card);
+    aspect(focused,size); assert.ok(inside(focused,card));
+    assert.ok(cameraScale(focused,size) >= 1-1e-6);
+    const force = cameraFocus(world,size,fit,card,true);
+    assert.ok(inside(force,card));
+    const out = cameraAt(world,size,cameraCenter(focused),cameraScale(focused,size)*.8);
+    const back = cameraAt(world,size,cameraCenter(out),cameraScale(out,size)/.8);
+    near(cameraScale(back,size),cameraScale(focused,size));
+    aspect(out,size); aspect(back,size);
+  }
+}
+const wide = [0,0,300040,330], size = [364,340], middleCard = [1200,82,192,92];
+const clipped = cameraAt(wide,size,[1410,128],2);
+assert.ok(!inside(clipped,middleCard));
+assert.ok(inside(cameraFocus(wide,size,clipped,middleCard),middleCard));
+const centered = cameraAt(wide,size,[2000,165],1);
+const moved = cameraAt(wide,size,[2048,165],1);
+near(moved[0]-centered[0],48); near(cameraScale(moved,size),1);
+const tiny = [80,50], smallCard = [38,82,192,92];
+const tinyFocus = cameraFocus(layouts[2].world,tiny,cameraFit(layouts[2].world,tiny,layouts[2].world),smallCard,true);
+assert.ok(inside(tinyFocus,smallCard)); aspect(tinyFocus,tiny);
+
+// Actual camera and switch functions from the rendered script, with synthetic geometry only.
+let bounds = layouts[0].world, view = [...bounds], fitContent = bounds, lastViewport = null,
+    fitMode = false, drag = null, topology = false;
+let selected = "0", visible = new Set(["0"]), hidden = false, graphSize = [364,340];
+const controls = new Map();
+const byId = id => {
+  if (!controls.has(id)) controls.set(id,{hidden:false,textContent:"",setAttribute(){}});
+  return controls.get(id);
+};
+const nodes = [{dataset:{x:"38",y:String(82+166*999)},hasAttribute:()=>hidden},
+    {dataset:{x:"38",y:"82"},hasAttribute:()=>false}];
+const rows = [{scrollIntoView(){}}];
+const graph = {getBoundingClientRect:()=>({width:graphSize[0],height:graphSize[1]}),
+  setAttribute(name,value){assert.equal(name,"viewBox"); assert.ok(value.split(" ").every(x=>Number.isFinite(Number(x))));}};
+function paintGraph(){}
+switchView(true); assert.ok(inside(view,layouts[0].card)); near(cameraScale(view,graphSize),1);
+assert.match(byId("zoom-level").textContent,/% of last fit$/);
+fit(); assert.ok(cameraScale(view,graphSize)<.01); assert.equal(fitMode,true);
+graphSize = [440,480]; syncCameraViewport(); assert.equal(fitMode,true);
+assert.ok(inside(view,layouts[0].card)); assert.ok(cameraScale(view,graphSize)<.01);
+hidden = true; const before = [...view]; centerNode("0",true); assert.deepEqual(view,before);
+hidden = false; centerNode("0",true); assert.ok(inside(view,layouts[0].card));
+near(cameraScale(view,graphSize),1); assert.equal(fitMode,false);
+graphSize = [620,550]; syncCameraViewport(); near(cameraScale(view,graphSize),1); aspect(view,graphSize);
+switchView(false); assert.equal(viewport(),null);
+visible.clear(); switchView(true); near(cameraScale(view,graphSize),1);
+"""
+    result = run([node, "-e", policy + methods + switch + controls], capture_output=True, text=True,
+                 timeout=15, check=False)
+    assert result.returncode == 0, (result.stdout, result.stderr)

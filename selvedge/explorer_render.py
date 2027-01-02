@@ -149,6 +149,7 @@ function paintGraph() {
     const key = node.dataset.record;
     const display = visible.has(key) && (!connected || connected.has(key));
     node.toggleAttribute("hidden", !display);
+    if (display) node.removeAttribute("aria-hidden"); else node.setAttribute("aria-hidden", "true");
     if (display) {shown.add(key); shownEntities.add(node.dataset.entity);}
     node.classList.toggle("selected", key === selected);
     node.classList.toggle("exception", key === exceptionKey);

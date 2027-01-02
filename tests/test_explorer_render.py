@@ -587,3 +587,52 @@ assert.deepEqual(captured,[1,6,7,8]);
         capture_output=True, text=True, timeout=15, check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_exact_javascript_filtered_graph_accessibility_visibility():
+    """Keep native AX graph groups aligned with the visible projection."""
+    node = which("node")
+    if node is None:
+        pytest.skip("optional JavaScript dev runtime not installed")
+    script = explorer_render._SCRIPT
+    paint = "function paintGraph() {" + script.split("function paintGraph() {", 1)[1].split(
+        "const comparisonFields", 1
+    )[0]
+    controls = r"""
+const assert = require("node:assert/strict");
+function attrs() {
+  return {attrs:new Map(), toggleAttribute(key,flag){
+    if (flag) this.attrs.set(key,""); else this.attrs.delete(key);
+  },setAttribute(key,value){this.attrs.set(key,value);},removeAttribute(key){this.attrs.delete(key);}};
+}
+function card(key) {
+  const a = attrs(), n = attrs();
+  n.dataset = {record:key,entity:key}; n.classList = {toggle(){}};
+  n.querySelector = () => a; n.anchor = a; return n;
+}
+const nodes = ["0","1","2"].map(card);
+const seams = [], labels = [], graph = {}, search = {value:"match"}, matching = new Set(["0"]);
+let focused = false, selected = "0", visible = new Set(["0"]), baseVisible = new Set(["0"]),
+    exceptionKey = null;
+const document = {querySelectorAll:()=>[]}, controls = new Map();
+const byId = id => { if(!controls.has(id)) controls.set(id,{}); return controls.get(id); };
+function lineage(){return new Set([selected]);}
+function assertState(expected) {
+  for(const n of nodes) {
+    const show = expected.includes(n.dataset.record);
+    assert.equal(n.attrs.has("hidden"),!show);
+    assert.equal(n.attrs.get("aria-hidden"),show ? undefined : "true");
+    assert.equal(n.anchor.attrs.get("tabindex"),show ? "0" : "-1");
+    assert.equal(n.anchor.attrs.get("aria-current"),n.dataset.record === selected ? "true" : undefined);
+  }
+}
+paintGraph(); assertState(["0"]);
+visible = new Set(["0","1"]); exceptionKey = "1"; paintGraph(); assertState(["0","1"]);
+selected = "1"; focused = true; paintGraph(); assertState(["1"]);
+focused = false; selected = "0"; visible = new Set(["0","1","2"]); exceptionKey = null;
+baseVisible = visible; paintGraph(); assertState(["0","1","2"]);
+visible = baseVisible = new Set(); paintGraph(); assertState([]);
+"""
+    result = run([node, "-e", paint + controls], capture_output=True, text=True,
+                 timeout=15, check=False)
+    assert result.returncode == 0, (result.stdout, result.stderr)

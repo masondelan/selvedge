@@ -2,7 +2,9 @@
 
 Only caller-provided, detached snapshots are read. Export is deliberately
 restricted to an existing private POSIX directory outside the selected
-repository. Same-user processes and the directory owner must be trusted.
+repository. Same-user processes and the directory owner must be trusted. Mode bits
+are not a complete ACL audit; path rechecks detect observed changes but
+cannot guarantee against a concurrent owner moving a directory after them.
 No path is removed on error: a partially created output is truncated by
 descriptor if possible, rather than unlinking a name that could be replaced.
 """
@@ -103,7 +105,8 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[count:]
 
 
-def _write_private(parent: int, path: Path, data: bytes) -> None:
+def _write_private(parent: int, path: Path, data: bytes, *, root: Path,
+                   repo_id: tuple[int, int], parent_id: tuple[int, int]) -> None:
     """Write only a new private file, never delete or overwrite a pathname."""
     try:
         fd = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -116,13 +119,23 @@ def _write_private(parent: int, path: Path, data: bytes) -> None:
         os.fchmod(fd, 0o600)
         _write_all(fd, data)
         os.fsync(fd)
-        opened = os.fstat(fd)
-        current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-        if (_inode(opened) != _inode(current) or opened.st_nlink != 1
-                or not stat.S_ISREG(opened.st_mode) or opened.st_size != len(data)
-                or stat.S_IMODE(opened.st_mode) != 0o600):
-            raise OSError("output changed")
-    except OSError:
+        # A directory can be renamed after the pre-write rewalk. Check
+        # the actual named path again after fsync while our fd is still open.
+        with _walk(root) as final_repo:
+            if _inode(os.fstat(final_repo)) != repo_id:
+                raise OSError("repository changed")
+            with _walk(path.parent, forbid=repo_id, trusted=True) as final_parent:
+                if (_private_parent(final_parent) != parent_id
+                        or _private_parent(parent) != parent_id):
+                    raise OSError("output directory changed")
+                opened = os.fstat(fd)
+                current = os.stat(path.name, dir_fd=final_parent, follow_symlinks=False)
+                if (_inode(opened) != _inode(current) or opened.st_nlink != 1
+                        or not stat.S_ISREG(opened.st_mode) or opened.st_size != len(data)
+                        or opened.st_uid != os.geteuid()
+                        or stat.S_IMODE(opened.st_mode) != 0o600):
+                    raise OSError("output changed")
+    except (OSError, ExplorerExportError):
         # Never unlink an output name based on an earlier stat: a same-user
         # process can replace it. Truncate only the descriptor we created.
         # The operation reports failure even if cleanup succeeds.
@@ -184,7 +197,8 @@ def export_explorer(*, repo: str, snapshot: str, project: str, closed_snapshot: 
                 with _walk(destination.parent, forbid=repo_id, trusted=True) as rechecked_parent:
                     if _private_parent(rechecked_parent) != parent_id or _private_parent(parent) != parent_id:
                         raise ExplorerExportError("output_changed", "Selected output directory changed.")
-                    _write_private(rechecked_parent, destination, data)
+                    _write_private(rechecked_parent, destination, data, root=root,
+                                   repo_id=repo_id, parent_id=parent_id)
     except ExplorerError:
         raise
     except OSError:

@@ -304,6 +304,28 @@ def test_write_failure_never_unlinks_replacement(selected, monkeypatch, replace)
         assert stat.S_IMODE(output.stat().st_mode) == 0o600
 
 
+@requires_projection
+def test_observed_directory_rename_after_successful_write_is_failure(selected, monkeypatch):
+    _, repo, snapshot, output = selected
+    relocated = repo / "relocated"
+    original_write = exporter._write_all
+
+    def write_then_replace_parent(fd, data):
+        original_write(fd, data)
+        output.parent.rename(relocated)
+        output.parent.mkdir(mode=0o700)
+        output.parent.chmod(0o700)
+        output.write_bytes(b"UNRELATED_REPLACEMENT")
+
+    monkeypatch.setattr(exporter, "_write_all", write_then_replace_parent)
+    receipt = _expect(_call(repo, snapshot, output), "output_write_failed", 3)
+    assert receipt["incomplete_output_possible"] is True
+    assert output.read_bytes() == b"UNRELATED_REPLACEMENT"
+    stub = relocated / output.name
+    assert stub.read_bytes() == b""
+    assert stat.S_IMODE(stub.stat().st_mode) == 0o600
+
+
 def test_existing_status_still_uses_normal_background(tmp_path, monkeypatch):
     monkeypatch.setenv("SELVEDGE_DB", str(tmp_path / "ordinary.sqlite"))
     seen = []

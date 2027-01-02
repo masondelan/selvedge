@@ -294,16 +294,40 @@ def _validate_scope(project: str, entities: tuple[str, ...], limit: int) -> list
     return sorted(set(paths))
 
 
-def _scope_sql(project: str, paths: list[str]) -> tuple[str, list[str]]:
+def _scope_sql(project: str, paths: list[str], utf8_range: bool = False) -> tuple[str, list[str]]:
     where = "project = ? COLLATE BINARY"
     params = [project]
-    if paths:
+    if paths and not utf8_range:
+        # BINARY uses the database's text encoding. UTF-16LE code units
+        # such as U+012E can compare between "." and "/" in byte order.
+        # Keep the original literal predicate for non-UTF-8 snapshots.
         where += " AND (" + " OR ".join(
             "(entity_path = ? COLLATE BINARY OR substr(entity_path,1,length(?)+1)=?||'.' COLLATE BINARY)"
             for _ in paths
         ) + ")"
         for path in paths:
             params.extend((path, path, path))
+        return where, params
+    if paths:
+        # Keep literal BINARY equality and dotted descendants, without
+        # evaluating substr/length/concatenation for every row and selector.
+        # In UTF-8 the half-open byte range [path + ".", path + "/") is
+        # exactly the dotted prefix: "." and "/" are adjacent ASCII values. Explicit
+        # BINARY collation keeps case, Unicode and wildcard-looking text
+        # literal. BLOB values cannot match either the TEXT equality or range.
+        where += (
+            " AND (entity_path COLLATE BINARY IN ("
+            + ",".join("?" for _ in paths)
+            + ") OR "
+            + " OR ".join(
+                "(entity_path COLLATE BINARY >= ? AND entity_path COLLATE BINARY < ?)"
+                for _ in paths
+            )
+            + ")"
+        )
+        params.extend(paths)
+        for path in paths:
+            params.extend((path + ".", path + "/"))
     return where, params
 
 
@@ -326,8 +350,8 @@ def _time(value: str) -> datetime:
 
 
 def _project(conn: sqlite3.Connection, project: str, paths: list[str], limit: int,
-             integrity: dict[str, str]) -> dict:
-    where, params = _scope_sql(project, paths)
+             integrity: dict[str, str], utf8_range: bool = False) -> dict:
+    where, params = _scope_sql(project, paths, utf8_range)
     # Count only the chosen project/entity scope; no foreign labels, actors,
     # IDs, counts, hashes or traversal are exported.
     evidence = (
@@ -510,6 +534,10 @@ def read_explorer_snapshot(*, snapshot: Path, project: str, closed_snapshot: boo
                 or conn.execute("PRAGMA temp_store").fetchone()[0] != 2
                 or conn.execute("PRAGMA query_only").fetchone()[0] != 1):
             raise ExplorerError("unsupported_host", "Required SQLite safety settings are unavailable.")
+        # Inspect SQLite's actual encoding after deserialization, before
+        # installing the restrictive authorizer. Only UTF-8 may use the
+        # binary dotted-prefix range; all other encodings keep legacy scope.
+        utf8_range = conn.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
         _budget(conn)
         conn.execute("BEGIN")
         conn.set_authorizer(_authorize)
@@ -524,7 +552,7 @@ def read_explorer_snapshot(*, snapshot: Path, project: str, closed_snapshot: boo
             "status": "checked", "scope": "sqlite_quick_check_only",
             "decision_chain": "not_checked",
         }
-        result = _project(conn, project, paths, limit, integrity)
+        result = _project(conn, project, paths, limit, integrity, utf8_range)
         result["scope"]["repository_store_presence_checked"] = repo is not None
         result["scope"]["repository_provenance"] = "unverified"
         if _json_size(result) > MAX_OUTPUT_BYTES:

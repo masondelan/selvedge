@@ -432,6 +432,166 @@ def test_projection_limit_preserves_bounded_identity_sort(tmp_path, field, value
     assert _tree(tmp_path) == before
 
 
+def test_binary_dotted_scope_matches_original_literal_predicate():
+    # This raw comparison includes malformed TEXT and BLOB values that
+    # storage does not normally produce. Read IDs only, not malformed text.
+    rows = [
+        ("exact", "a", "P"), ("dot", "a.", "P"),
+        ("nested", "a.b.c", "P"), ("case", "A.b", "P"),
+        ("slash", "a/b", "P"), ("near", "ab", "P"),
+        ("nul_after_dot", "a.\x00suffix", "P"),
+        ("nul_before_dot", "a\x00.b", "P"),
+        ("blob", b"a.b", "P"), ("foreign", "a.b", "other"),
+        ("wild_literal", "%_.child", "P"), ("wild_near", "xx.child", "P"),
+        ("file", "file.py", "P"), ("file_bak", "file.py.bak", "P"),
+        ("file_symbol", "file.py::func", "P"),
+        ("accent", "é.child", "P"), ("combining", "e\u0301.child", "P"),
+        ("rtl", "مرحبا.日本語", "P"), ("emoji", "🙂.child", "P"),
+        ("canonical_slash", "src/a.child", "P"),
+        ("dotdot", "a..b.child", "P"),
+    ]
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE events(id TEXT, entity_path TEXT, project TEXT)")
+        conn.executemany("INSERT INTO events VALUES(?,?,?)", rows)
+        conn.executemany(
+            "INSERT INTO events VALUES(?, CAST(? AS TEXT), 'P')",
+            [("bad_utf8_after_dot", b"a.\xff"), ("bad_utf8_before_dot", b"a\xff.b")],
+        )
+
+        def selected(paths):
+            where, params = explorer._scope_sql("P", paths, True)
+            current = conn.execute(
+                f"SELECT id FROM events NOT INDEXED WHERE {where}", params,
+            ).fetchall()
+            legacy = (
+                "project = ? COLLATE BINARY AND ("
+                + " OR ".join(
+                    "(entity_path = ? COLLATE BINARY OR "
+                    "substr(entity_path,1,length(?)+1)=?||'.' COLLATE BINARY)"
+                    for _ in paths
+                )
+                + ")"
+            )
+            original = conn.execute(
+                f"SELECT id FROM events NOT INDEXED WHERE {legacy}",
+                ["P", *(p for path in paths for p in (path, path, path))],
+            ).fetchall()
+            assert current == original
+            return {row[0] for row in current}
+
+        assert selected(["a", "a.b"]) == {
+            "exact", "dot", "nested", "dotdot", "nul_after_dot", "bad_utf8_after_dot",
+        }
+        assert selected(["A", "%_", "file.py"]) == {
+            "case", "wild_literal", "file", "file_bak",
+        }
+        assert selected(["é", "مرحبا", "🙂", "src/a"]) == {
+            "accent", "rtl", "emoji", "canonical_slash",
+        }
+        assert selected(["e\u0301", "a..b"]) == {"combining", "dotdot"}
+        assert selected(["not-present"]) == set()
+
+
+@requires_projection
+@pytest.mark.parametrize("encoding", ["UTF-16le", "UTF-16be"])
+def test_non_utf8_snapshot_keeps_legacy_scope(tmp_path, encoding):
+    # Force the actual database encoding before the ordinary storage schema
+    # is created. UTF-16LE byte comparison can put U+012E and U+032E in
+    # the ASCII dot-to-slash range even though neither is a dot.
+    snapshot = tmp_path / "encoded.sqlite"
+    with closing(sqlite3.connect(snapshot)) as conn:
+        conn.execute(f"PRAGMA encoding='{encoding}'")
+        conn.execute("CREATE TABLE encoding_seed(x)")
+        conn.execute("DROP TABLE encoding_seed")
+        conn.commit()
+    storage = SelvedgeStorage(snapshot)
+    storage.log_event_batch([
+        _event("one", entity="a\u012echild"),
+        _event("two", entity="a\u032echild", minute=1),
+    ])
+    with closing(sqlite3.connect(snapshot)) as conn:
+        assert conn.execute("PRAGMA encoding").fetchone()[0] == encoding
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+        where, params = explorer._scope_sql("P", ["a"], False)
+        assert "substr(entity_path" in where
+        assert conn.execute(f"SELECT id FROM events WHERE {where}", params).fetchall() == []
+    before = _tree(tmp_path)
+    result = _read(snapshot, entities=("a",))
+    assert result["state"] == "filtered_empty" and result["total_matching"] == 0
+    # The existing UTF-8 projection decoder fails closed when UTF-16 bytes
+    # of a matching record are selected; do not broaden that behavior.
+    with pytest.raises(explorer.ExplorerError) as error:
+        _read(snapshot, entities=("a\u012echild",))
+    assert error.value.code == "row"
+    assert _read(snapshot, "not-recorded", entities=("a",))["state"] == "empty"
+    assert _tree(tmp_path) == before
+
+
+@requires_projection
+@pytest.mark.parametrize(("sql", "matches"), [
+    ("CAST(X'612EFF' AS TEXT)", True),
+    ("CAST(X'61FF2E62' AS TEXT)", False),
+    ("CAST(X'612E62' AS BLOB)", False),
+    ("'a.'||char(0)||'child'", True),
+    ("'a'||char(0)||'.child'", False),
+])
+def test_scope_malformed_entity_stays_fail_closed_or_unselected(tmp_path, sql, matches):
+    snapshot = _snapshot(tmp_path / "malformed.sqlite", [_event("id", entity="a.b")])
+    with closing(sqlite3.connect(snapshot)) as conn:
+        conn.execute(f"UPDATE events SET entity_path={sql}")
+        conn.commit()
+    before = _tree(tmp_path)
+    if matches:
+        with pytest.raises(explorer.ExplorerError) as invalid:
+            _read(snapshot, entities=("a",))
+        assert invalid.value.code == "row"
+    else:
+        result = _read(snapshot, entities=("a",))
+        assert result["state"] == "filtered_empty" and result["total_matching"] == 0
+    assert _tree(tmp_path) == before
+
+
+@requires_projection
+def test_many_literal_filters_remain_within_work_guard(tmp_path):
+    # Mixed and absent 32-filter scans over 10k ordinary rows. Both must
+    # finish the real bounded read, without increasing the 4M-step cap.
+    from datetime import datetime, timedelta, timezone
+
+    epoch = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    events = [
+        ChangeEvent(
+            id=f"many-{i:05d}",
+            timestamp=(epoch + timedelta(seconds=i // 3)).isoformat(),
+            project="other" if i % 97 == 0 else "P",
+            entity_path=f"main.lane{i % 37:02d}",
+            change_type="reject", reasoning=f"reason-{i}",
+        )
+        for i in range(10_000)
+    ]
+    snapshot = _snapshot(tmp_path / "many.sqlite", events)
+    before = _tree(tmp_path)
+    absent = tuple(f"nonexistent-{i:02d}" for i in range(32))
+    mixed = absent[:-1] + ("main.lane00",)
+    selected = sorted(
+        (row for row in events if row.project == "P" and row.entity_path == "main.lane00"),
+        key=lambda row: (row.timestamp, row.id), reverse=True,
+    )
+    result = _read(snapshot, entities=mixed, limit=100)
+    assert result["state"] == "matched"
+    assert result["scope"]["entities"] == sorted(mixed)
+    assert result["total_matching"] == len(selected)
+    assert result["shown"] == 100
+    assert result["omitted_by_limit"] == len(selected) - 100
+    assert result["omitted_by_budget"] == 0
+    assert [row["id"] for row in result["events"]] == [row.id for row in selected[:100]]
+
+    result = _read(snapshot, entities=absent, limit=100)
+    assert result["scope"]["entities"] == sorted(absent)
+    assert result["state"] == "filtered_empty"
+    assert result["total_matching"] == result["shown"] == result["omitted"] == 0
+    assert _tree(tmp_path) == before
+
+
 @requires_projection
 def test_in_memory_authorizer_denies_writes_attach_and_functions(tmp_path, monkeypatch):
     snapshot = _snapshot(tmp_path / "closed.sqlite", [_event("id")])

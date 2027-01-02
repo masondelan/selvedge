@@ -113,6 +113,13 @@ def test_shared_trace_topology_records_and_direction():
     assert b"Unresolved reference: target unavailable in this projection" in document
 
 
+def test_search_control_responsive_flex_rule_is_rendered():
+    """Guard the responsive rule; measured layout belongs to browser QA."""
+    document = render_explorer_html(_projection([_row(1)], []))
+    assert b".controls>.search-control{flex:1 1 240px;min-width:min(100%,240px)}" in document
+    assert b".search-control{flex:1;min-width:150px}" not in document
+
+
 def test_native_table_is_default_without_script_and_evidence_labels_are_honest():
     projection = _projection([_row(1)], [])
     document = render_explorer_html(projection)
@@ -377,14 +384,14 @@ assert.ok(inside(tinyFocus,smallCard)); aspect(tinyFocus,tiny);
 // Actual camera and switch functions from the rendered script, with synthetic geometry only.
 let bounds = layouts[0].world, view = [...bounds], fitContent = bounds, lastViewport = null,
     fitMode = false, drag = null, topology = false;
-let selected = "0", visible = new Set(["0"]), hidden = false, graphSize = [364,340];
+let selected = "0", visible = new Set(["0"]), hidden = false, otherHidden = false, graphSize = [364,340];
 const controls = new Map();
 const byId = id => {
   if (!controls.has(id)) controls.set(id,{hidden:false,textContent:"",setAttribute(){}});
   return controls.get(id);
 };
 const nodes = [{dataset:{x:"38",y:String(82+166*999)},hasAttribute:()=>hidden},
-    {dataset:{x:"38",y:"82"},hasAttribute:()=>false}];
+    {dataset:{x:"38",y:"82"},hasAttribute:()=>otherHidden}];
 const rows = [{scrollIntoView(){}}];
 const graph = {getBoundingClientRect:()=>({width:graphSize[0],height:graphSize[1]}),
   setAttribute(name,value){assert.equal(name,"viewBox"); assert.ok(value.split(" ").every(x=>Number.isFinite(Number(x))));}};
@@ -407,7 +414,94 @@ hidden = false; centerNode("0",true); hidden = true;
 fitIfNoVisibleCards(); assert.ok(inside(view,[38,82,192,92]));
 // Do not reset an intentional pan when a surviving card still intersects.
 const beforePan = [...view]; fitIfNoVisibleCards(); assert.deepEqual(view,beforePan);
+// A narrow resize can remove the last visible card even with an unchanged
+// center and scale. Recover the shown subset, never reveal the hidden selection.
+bounds = wide; nodes[0].dataset.x = "299738"; nodes[0].dataset.y = "82";
+const shownCard = [38,82,192,92];
+const overlaps = (v,c) => c[0] < v[0]+v[2] && c[0]+c[2] > v[0] &&
+    c[1] < v[1]+v[3] && c[1]+c[3] > v[1];
+graphSize = [620,550]; setCamera(cameraAt(bounds,graphSize,[515,165],1),graphSize);
+assert.deepEqual(view,[205,-110,620,550]); assert.ok(overlaps(view,shownCard));
+const selectedBeforeResize = selected, visibleBeforeResize = [...visible];
+graphSize = [364,340]; syncCameraViewport();
+assert.ok(inside(view,shownCard)); assert.equal(fitMode,true);
+assert.equal(selected,selectedBeforeResize); assert.deepEqual([...visible],visibleBeforeResize);
+assert.equal(nodes[0].hasAttribute("hidden"),true); assert.equal(nodes[1].hasAttribute("hidden"),false);
+// Widening after recovery retains the shown subset's fit.
+graphSize = [620,550]; syncCameraViewport();
+assert.ok(inside(view,shownCard)); assert.equal(fitMode,true);
+// A resize that preserves positive overlap must retain center, scale and pan.
+setCamera(cameraAt(bounds,graphSize,[340,165],1),graphSize);
+graphSize = [364,340]; syncCameraViewport();
+assert.deepEqual(view,[158,-5,364,340]); assert.ok(overlaps(view,shownCard)); assert.equal(fitMode,false);
+graphSize = [620,550]; syncCameraViewport();
+assert.deepEqual(view,[30,-110,620,550]); assert.equal(fitMode,false);
+// With nothing shown, do not fit a hidden card or alter filters/selection.
+otherHidden = true; visible = new Set();
+setCamera(cameraAt(bounds,graphSize,[515,165],1),graphSize);
+graphSize = [364,340]; syncCameraViewport();
+assert.deepEqual(view,[333,-5,364,340]); assert.equal(fitMode,false);
+graphSize = [620,550]; syncCameraViewport();
+assert.deepEqual(view,[205,-110,620,550]); assert.equal(fitMode,false);
+assert.equal(selected,selectedBeforeResize); assert.deepEqual([...visible],[]);
+assert.equal(nodes[0].hasAttribute("hidden"),true); assert.equal(nodes[1].hasAttribute("hidden"),true);
 """
     result = run([node, "-e", policy + methods + switch + controls], capture_output=True, text=True,
+                 timeout=15, check=False)
+    assert result.returncode == 0, (result.stdout, result.stderr)
+
+
+def test_exact_javascript_canvas_keyboard_modifier_passthrough():
+    """Exercise the actual listener; browser shortcut semantics remain external."""
+    node = which("node")
+    if node is None:
+        pytest.skip("optional JavaScript dev runtime not installed")
+    script = explorer_render._SCRIPT
+    listener = 'canvas.addEventListener("keydown", e => {' + script.split(
+        'canvas.addEventListener("keydown", e => {', 1
+    )[1].split("\n  });", 1)[0] + "\n});"
+    controls = r"""
+const assert = require("node:assert/strict");
+let handler, calls = [], view = [10,20,200,100];
+const original = [...view];
+const canvas = {addEventListener(type,fn){assert.equal(type,"keydown");handler=fn;}};
+function setView(...next){calls.push(["pan",...next]);view=next;}
+function zoom(factor){calls.push(["zoom",factor]);view=[view[0],view[1],view[2]*factor,view[3]*factor];}
+function fit(){calls.push(["fit"]);view=[0,0,1000,600];}
+function key(name,options={}) {
+  let prevented = 0, stopped = 0, immediate = 0;
+  calls = []; view = [...original];
+  handler({key:name,target:canvas,ctrlKey:false,metaKey:false,altKey:false,shiftKey:false,
+    preventDefault(){prevented++;},stopPropagation(){stopped++;},
+    stopImmediatePropagation(){immediate++;},...options});
+  return {prevented,stopped,immediate,calls,view};
+}
+function untouched(name,options={}) {
+  const result = key(name,options);
+  assert.deepEqual(result,{prevented:0,stopped:0,immediate:0,calls:[],view:original});
+}
+function handled(name,call,options={}) {
+  const result = key(name,options);
+  assert.equal(result.prevented,1); assert.equal(result.stopped,0); assert.equal(result.immediate,0);
+  assert.deepEqual(result.calls,[call]); assert.notDeepEqual(result.view,original);
+}
+"""
+    assertions = r"""
+for (const modifier of ["ctrlKey","metaKey","altKey"]) {
+  for (const name of ["=","+","-","ArrowLeft","ArrowRight","ArrowUp","ArrowDown","Home"])
+    untouched(name,{[modifier]:true});
+}
+untouched("+",{ctrlKey:true,metaKey:true,shiftKey:true});
+untouched("=",{target:{}}); untouched("Tab"); untouched("0",{metaKey:true});
+handled("=",["zoom",.8]);
+handled("+",["zoom",.8],{shiftKey:true});
+handled("-",["zoom",1.25]);
+handled("ArrowLeft",["pan",-14,20,200,100]);
+handled("ArrowRight",["pan",34,20,200,100]);
+handled("ArrowUp",["pan",10,8,200,100]);
+handled("ArrowDown",["pan",10,32,200,100]);
+handled("Home",["fit"]);
+"""
+    result = run([node, "-e", controls + listener + assertions], capture_output=True, text=True,
                  timeout=15, check=False)
     assert result.returncode == 0, (result.stdout, result.stderr)

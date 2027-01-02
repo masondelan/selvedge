@@ -120,6 +120,13 @@ def test_search_control_responsive_flex_rule_is_rendered():
     assert b".search-control{flex:1;min-width:150px}" not in document
 
 
+def test_sticky_table_header_scroll_padding_is_rendered():
+    """Guard the focus-scroll clearance rule; native behavior belongs to browser QA."""
+    document = render_explorer_html(_projection([_row(1)], []))
+    assert b".enhanced .table-wrap{max-height:64vh;overflow:auto;scroll-padding-block-start:4rem}" in document
+    assert b".enhanced .table-wrap thead{position:sticky;top:0;z-index:1}" in document
+
+
 def test_native_table_is_default_without_script_and_evidence_labels_are_honest():
     projection = _projection([_row(1)], [])
     document = render_explorer_html(projection)

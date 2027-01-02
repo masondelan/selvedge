@@ -512,3 +512,78 @@ handled("Home",["fit"]);
     result = run([node, "-e", controls + listener + assertions], capture_output=True, text=True,
                  timeout=15, check=False)
     assert result.returncode == 0, (result.stdout, result.stderr)
+
+
+def test_exact_javascript_pointer_drag_ownership():
+    """Actual pointer listener source with deterministic stubs, not a browser."""
+    node = which("node")
+    if node is None:
+        pytest.skip("Node is not installed")
+    script = explorer_render._SCRIPT
+    listener = 'graph.addEventListener("pointerdown", e => {' + script.split(
+        'graph.addEventListener("pointerdown", e => {', 1
+    )[1].split('graph.addEventListener("wheel"', 1)[0]
+    controls = r"""
+const assert = require("node:assert/strict");
+const handlers = new Map(), captured = [], moves = [];
+class Element {
+  constructor(link=false) {this.link=link;}
+  closest(selector) {assert.equal(selector, "a"); return this.link ? this : null;}
+}
+let drag=null, view=[0,0,620,550], failCapture=false;
+const graph = {
+  addEventListener(type, fn) {handlers.set(type,fn);},
+  setPointerCapture(id) {if (failCapture) throw new Error("not active"); captured.push(id);},
+  getBoundingClientRect() {return {width:620,height:550};}
+};
+function cameraScale() {return 1;}
+function setView(...next) {moves.push(next); view=next;}
+function emit(type,id,options={}) {
+  handlers.get(type)({pointerId:id,isPrimary:true,pointerType:"mouse",button:0,
+    target:new Element(),clientX:10,clientY:20,...options});
+}
+function owner(id) {assert.equal(drag?.id ?? null,id);}
+"""
+    assertions = r"""
+// Only an uncaptured primary press can begin a drag. A secondary finger
+// or a second device's primary pointer cannot take over an active owner.
+emit("pointerdown",1,{pointerType:"touch"});
+owner(1); assert.deepEqual(captured,[1]);
+emit("pointermove",1,{clientX:30,clientY:40}); assert.equal(moves.length,1);
+emit("pointerdown",2,{pointerType:"touch",isPrimary:false});
+emit("pointerdown",3,{pointerType:"pen"});
+owner(1); assert.deepEqual(captured,[1]);
+emit("pointermove",2,{clientX:99}); emit("pointermove",3,{clientX:99});
+assert.equal(moves.length,1);
+for (const type of ["pointerup","pointercancel","lostpointercapture"]) {
+  emit(type,2); owner(1);
+}
+emit("pointermove",1,{clientX:50,clientY:60}); assert.equal(moves.length,2);
+assert.deepEqual(moves[1],[-40,-40,620,550]);
+emit("pointerup",1); owner(null);
+emit("pointermove",1,{clientX:80}); assert.equal(moves.length,2);
+
+// Secondary touch alone, right-click, link and non-element never acquire.
+for (const o of [{isPrimary:false,pointerType:"touch"},{button:2},
+                 {target:new Element(true)},{target:null}]) {
+  emit("pointerdown",4,o); owner(null);
+}
+assert.deepEqual(captured,[1]);
+
+// A failed native capture must not leave a stranded owner.
+failCapture=true; emit("pointerdown",5); owner(null); failCapture=false;
+for (const [id,type,end] of [[6,"mouse","pointerup"],[7,"pen","pointercancel"],
+                              [8,"touch","lostpointercapture"]]) {
+  emit("pointerdown",id,{pointerType:type}); owner(id);
+  emit("pointermove",id,{clientX:50,clientY:60});
+  emit(end,id); owner(null);
+  const count=moves.length; emit("pointermove",id,{clientX:90});
+  assert.equal(moves.length,count);
+}
+assert.deepEqual(captured,[1,6,7,8]);
+"""
+    result = run(
+        [node, "-e", controls + listener + assertions],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr

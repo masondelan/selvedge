@@ -475,9 +475,9 @@ if (graph) {
   window.addEventListener("resize", syncCameraViewport);
   for (const n of nodes) n.querySelector("a").addEventListener("focus", () => centerNode(n.dataset.record));
   graph.addEventListener("pointerdown", e => {
-    if (e.button !== 0 || !(e.target instanceof Element) || e.target.closest("a")) return;
+    if (drag || !e.isPrimary || e.button !== 0 || !(e.target instanceof Element) || e.target.closest("a")) return;
+    try {graph.setPointerCapture(e.pointerId);} catch (_) {return;}
     drag = {id:e.pointerId,x:e.clientX,y:e.clientY,view:[...view]};
-    graph.setPointerCapture(e.pointerId);
   });
   graph.addEventListener("pointermove", e => {
     if (!drag || drag.id !== e.pointerId) return;
@@ -485,7 +485,9 @@ if (graph) {
     const scale = 1/cameraScale(drag.view,[Math.max(1,rect.width),Math.max(1,rect.height)]);
     setView(drag.view[0]-(e.clientX-drag.x)*scale,drag.view[1]-(e.clientY-drag.y)*scale,drag.view[2],drag.view[3]);
   });
-  for (const type of ["pointerup","pointercancel","lostpointercapture"]) graph.addEventListener(type, () => {drag=null;});
+  for (const type of ["pointerup","pointercancel","lostpointercapture"]) graph.addEventListener(type, e => {
+    if (drag && drag.id === e.pointerId) drag=null;
+  });
   graph.addEventListener("wheel", e => {
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault(); zoom(e.deltaY>0 ? 1.25 : .8);

@@ -18,7 +18,7 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -251,15 +251,19 @@ def _authorize(action: int, arg1: str | None, arg2: str | None,
     return sqlite3.SQLITE_DENY
 
 
-def _budget(conn: sqlite3.Connection) -> None:
+def _budget(conn: sqlite3.Connection) -> Callable[[], bool]:
     calls = 0
+    exhausted = False
 
     def stop() -> int:
-        nonlocal calls
+        nonlocal calls, exhausted
         calls += 1000
-        return int(calls > MAX_SQL_STEPS)
+        if calls > MAX_SQL_STEPS:
+            exhausted = True
+        return int(exhausted)
 
     conn.set_progress_handler(stop, 1000)
+    return lambda: exhausted
 
 
 def _json_size(value: object) -> int:
@@ -511,6 +515,7 @@ def read_explorer_snapshot(*, snapshot: Path, project: str, closed_snapshot: boo
             raise ExplorerError(inspection["state"], "The selected repository has no usable local store.")
     data = _read_snapshot(snapshot)
     conn = sqlite3.connect(":memory:")
+    budget_exhausted: Callable[[], bool] | None = None
     try:
         deserialize = getattr(conn, "deserialize", None)
         if not callable(deserialize):
@@ -538,7 +543,7 @@ def read_explorer_snapshot(*, snapshot: Path, project: str, closed_snapshot: boo
         # installing the restrictive authorizer. Only UTF-8 may use the
         # binary dotted-prefix range; all other encodings keep legacy scope.
         utf8_range = conn.execute("PRAGMA encoding").fetchone()[0] == "UTF-8"
-        _budget(conn)
+        budget_exhausted = _budget(conn)
         conn.execute("BEGIN")
         conn.set_authorizer(_authorize)
         _schema(conn)
@@ -560,7 +565,16 @@ def read_explorer_snapshot(*, snapshot: Path, project: str, closed_snapshot: boo
         return result
     except ExplorerError:
         raise
-    except (sqlite3.DatabaseError, UnicodeError, TypeError, ValueError, OverflowError):
-        raise ExplorerError("snapshot_invalid", "Snapshot is invalid, unsupported, or exceeded the read work limit.") from None
+    except (sqlite3.DatabaseError, UnicodeError, TypeError, ValueError, OverflowError) as exc:
+        # Preserve the existing machine-readable error/exit contract. Only
+        # the actual progress callback can establish that our work cap fired.
+        if isinstance(exc, sqlite3.DatabaseError) and budget_exhausted is not None and budget_exhausted():
+            raise ExplorerError(
+                "snapshot_invalid",
+                "Snapshot exceeded the read work limit. Try a smaller explicit entity "
+                "selection or a smaller trusted closed snapshot; reducing the displayed "
+                "row limit alone may not reduce read work.",
+            ) from None
+        raise ExplorerError("snapshot_invalid", "Snapshot is invalid or unsupported.") from None
     finally:
         conn.close()

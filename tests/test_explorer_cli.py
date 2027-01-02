@@ -38,7 +38,7 @@ def _tree(directory):
 
 
 @pytest.fixture
-def selected(tmp_path, monkeypatch):
+def selected(tmp_path, monkeypatch, request):
     root = tmp_path.resolve()
     repo = root / "selected"
     repo.mkdir()
@@ -53,6 +53,10 @@ def selected(tmp_path, monkeypatch):
                     entity_path="app.token", change_type="reject", reasoning="FOREIGN_SENTINEL"),
         ChangeEvent(id="empty-id", timestamp="2026-12-01T00:03:00Z", project="",
                     entity_path="app.token", change_type="reject", reasoning="Literal unlabeled decision."),
+    ] + [
+        ChangeEvent(id=f"dense-{i}", timestamp="2026-12-01T00:00:00Z", project="P",
+                    entity_path="app.extra", change_type="reject", reasoning="Dense fixture.")
+        for i in range(getattr(request, "param", 0))
     ])
     with closing(sqlite3.connect(snapshot)) as conn:
         assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
@@ -134,6 +138,52 @@ def test_cli_scoped_private_export(selected, project, reason, forbidden):
     after = _tree(root)
     assert after.pop(str(output.relative_to(root)))
     assert after == before
+
+
+@requires_projection
+@pytest.mark.parametrize("selected", [200], indirect=True)
+def test_cli_read_work_limit_has_actionable_safe_message(selected, monkeypatch):
+    root, repo, snapshot, output = selected
+    before = _tree(root)
+    # Force the real progress callback to interrupt this small fixture,
+    # without relying on an exact SQLite-version-specific VM step count.
+    monkeypatch.setattr(explorer, "MAX_SQL_STEPS", 0)
+    result = _call(repo, snapshot, output)
+    receipt = _expect(result, "snapshot_invalid", 5)
+    assert receipt["message"] == (
+        "Snapshot exceeded the read work limit. Try a smaller explicit entity "
+        "selection or a smaller trusted closed snapshot; reducing the displayed "
+        "row limit alone may not reduce read work."
+    )
+    assert receipt["incomplete_output_possible"] is False
+    assert str(root) not in result.output
+    assert _tree(root) == before
+    # Human output gives the same recovery guidance, not SQLite internals.
+    args = [arg for arg in _args(repo, snapshot, output) if arg != "--json"]
+    human = CliRunner().invoke(cli, args)
+    assert human.exit_code == 5
+    assert receipt["message"] in human.output
+    assert str(root) not in human.output
+    assert _tree(root) == before
+
+
+@requires_projection
+def test_cli_unrelated_sqlite_interrupt_does_not_claim_our_work_limit(selected, monkeypatch):
+    root, repo, snapshot, output = selected
+    before = _tree(root)
+
+    def interrupt(*_args, **_kwargs):
+        # Do not infer our budget from arbitrary exception text or code.
+        raise sqlite3.OperationalError("interrupted: PRIVATE_FIXTURE_DETAIL")
+
+    monkeypatch.setattr(explorer, "_project", interrupt)
+    result = _call(repo, snapshot, output)
+    receipt = _expect(result, "snapshot_invalid", 5)
+    assert receipt["message"] == "Snapshot is invalid or unsupported."
+    assert receipt["incomplete_output_possible"] is False
+    assert "PRIVATE_FIXTURE_DETAIL" not in result.output
+    assert str(root) not in result.output
+    assert _tree(root) == before
 
 
 @requires_projection

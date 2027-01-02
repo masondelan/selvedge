@@ -103,7 +103,30 @@ const entityNames = new Map(rows.map(row => [row.dataset.entity, row.querySelect
 let selected = null, visible = new Set(), baseVisible = new Set(), matching = new Set();
 let matchKeys = [], exceptionKey = null, topology = false, focused = false, lastInspectorSignature = "";
 let bounds = graph ? graph.getAttribute("viewBox").split(" ").map(Number) : [0,0,960,450];
-let view = [...bounds], fitScale = bounds[2], drag = null;
+// BEGIN pure topology camera policy
+function cameraScale(v, size) { return Math.min(size[0]/v[2],size[1]/v[3]); }
+function cameraCenter(v) { return [v[0]+v[2]/2,v[1]+v[3]/2]; }
+function cameraAt(world,size,center,scale) {
+  scale = Math.max(cameraScale(world,size)/2,Math.min(4,scale));
+  const w = size[0]/scale, h = size[1]/scale;
+  const axis = (c,origin,length,span) => span >= length ? origin+(length-span)/2 :
+    Math.max(origin,Math.min(origin+length-span,c-span/2));
+  return [axis(center[0],world[0],world[2],w),axis(center[1],world[1],world[3],h),w,h];
+}
+function cameraFit(world,size,content) {
+  return cameraAt(world,size,cameraCenter(content),cameraScale(content,size));
+}
+function cameraFocus(world,size,current,card,force=false) {
+  const scale = cameraScale(current,size);
+  const available = Math.min(Math.max(1,size[0]-24)/card[2],Math.max(1,size[1]-24)/card[3]);
+  const target = Math.min(1,available);
+  const inside = card[0] >= current[0] && card[1] >= current[1] &&
+    card[0]+card[2] <= current[0]+current[2] && card[1]+card[3] <= current[1]+current[3];
+  if (!force && inside && scale >= target-1e-9) return current;
+  return cameraAt(world,size,cameraCenter(card),Math.max(target,Math.min(scale,available)));
+}
+// END pure topology camera policy
+let view = [...bounds], fitContent = bounds, lastViewport = null, fitMode = false, drag = null;
 const neighbors = new Map();
 for (const edge of seams) {
   const a = edge.dataset.source, b = edge.dataset.target;
@@ -306,7 +329,7 @@ function switchView(next) {
   byId("trace-button").setAttribute("aria-pressed", String(!next));
   byId("topology-button").setAttribute("aria-pressed", String(next));
   if (next) {
-    paintGraph(); if (graph) {fit(); if (selected !== null && visible.has(selected)) centerNode(selected);}
+    paintGraph(); if (graph) {syncCameraViewport(); if (selected !== null && visible.has(selected)) centerNode(selected);}
   } else if (selected !== null && visible.has(selected)) {
     rows[Number(selected)].scrollIntoView({block:"nearest"});
   }
@@ -324,39 +347,60 @@ function reveal(target, moveFocus) {
     rows[Number(target)].scrollIntoView({block:"nearest"});
   }
 }
-function setView(x, y, w, h) {
-  const minW = 180, minH = 100;
-  w = Math.max(minW, Math.min(bounds[2]*2, w));
-  h = Math.max(minH, Math.min(bounds[3]*2, h));
-  const minX = Math.min(bounds[0], bounds[0]+bounds[2]-w), maxX = Math.max(bounds[0], bounds[0]+bounds[2]-w);
-  const minY = Math.min(bounds[1], bounds[1]+bounds[3]-h), maxY = Math.max(bounds[1], bounds[1]+bounds[3]-h);
-  view = [Math.max(minX, Math.min(maxX, x)), Math.max(minY, Math.min(maxY, y)), w, h];
-  graph.setAttribute("viewBox", view.map(n => n.toFixed(2)).join(" "));
-  byId("zoom-level").textContent = Math.round(fitScale / w * 100) + "% of fit";
+function viewport() {
+  if (!graph || !topology) return null;
+  const rect = graph.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0 ? [rect.width,rect.height] : null;
+}
+function setCamera(next,size,isFit=false) {
+  view = next;
+  fitMode = isFit;
+  lastViewport = size;
+  graph.setAttribute("viewBox", view.map(n => n.toFixed(6)).join(" "));
+  const fitScale = cameraScale(cameraFit(bounds,size,fitContent),size);
+  const percent = cameraScale(view,size)/fitScale*100;
+  byId("zoom-level").textContent = (percent < 1 ? "<1" : Math.round(percent)) + "% of last fit";
+}
+function setView(x,y,w,h) {
+  const size = viewport();
+  if (!size) return;
+  const proposed = [x,y,w,h];
+  setCamera(cameraAt(bounds,size,cameraCenter(proposed),cameraScale(proposed,size)),size);
 }
 function fit() {
-  if (!graph) return;
+  const size = viewport();
+  if (!size) return;
   const selectedNodes = nodes.filter(n => !n.hasAttribute("hidden"));
-  if (!selectedNodes.length) {fitScale = bounds[2]; setView(...bounds); return;}
-  const xs = selectedNodes.map(n => Number(n.dataset.x)), ys = selectedNodes.map(n => Number(n.dataset.y));
-  const minX = Math.max(0, Math.min(...xs)-40), minY = Math.max(0, Math.min(...ys)-55);
-  const maxX = Math.min(bounds[2], Math.max(...xs)+240), maxY = Math.min(bounds[3], Math.max(...ys)+130);
-  const w = Math.max(180, maxX-minX), h = Math.max(100, maxY-minY);
-  fitScale = w; setView(minX,minY,w,h);
+  fitContent = bounds;
+  if (selectedNodes.length) {
+    const xs = selectedNodes.map(n => Number(n.dataset.x)), ys = selectedNodes.map(n => Number(n.dataset.y));
+    const minX = Math.max(0,Math.min(...xs)-40), minY = Math.max(0,Math.min(...ys)-55);
+    const maxX = Math.min(bounds[2],Math.max(...xs)+240), maxY = Math.min(bounds[3],Math.max(...ys)+130);
+    fitContent = [minX,minY,Math.max(180,maxX-minX),Math.max(100,maxY-minY)];
+  }
+  setCamera(cameraFit(bounds,size,fitContent),size,true);
+}
+function syncCameraViewport() {
+  const size = viewport();
+  if (!size) return;
+  if (!lastViewport) { fit(); return; }
+  if (size[0] !== lastViewport[0] || size[1] !== lastViewport[1]) {
+    if (fitMode) fit();
+    else setCamera(cameraAt(bounds,size,cameraCenter(view),cameraScale(view,lastViewport)),size);
+    drag = null;
+  }
 }
 function zoom(factor) {
-  if (!graph) return;
-  const w = view[2]*factor, h = view[3]*factor;
-  setView(view[0]+(view[2]-w)/2,view[1]+(view[3]-h)/2,w,h);
+  const size = viewport();
+  if (!size) return;
+  setCamera(cameraAt(bounds,size,cameraCenter(view),cameraScale(view,size)/factor),size);
 }
-function centerNode(key, force=false) {
-  if (!graph || !nodes[Number(key)]) return;
-  const n = nodes[Number(key)], x = Number(n.dataset.x)+96, y = Number(n.dataset.y)+44;
-  if (force || x < view[0] || x > view[0]+view[2] || y < view[1] || y > view[1]+view[3] || view[2] > 1250) {
-    const rect = graph.getBoundingClientRect();
-    const width = Math.min(view[2], Math.max(260, rect.width * 1.15)), height = Math.min(view[3], Math.max(180, rect.height * 1.15));
-    setView(x-width/2,y-height/2,width,height);
-  }
+function centerNode(key,force=false) {
+  const size = viewport(), n = nodes[Number(key)];
+  if (!size || !n || n.hasAttribute("hidden")) return;
+  const card = [Number(n.dataset.x),Number(n.dataset.y),192,92];
+  const next = cameraFocus(bounds,size,view,card,force);
+  if (next !== view) setCamera(next,size);
 }
 for (const control of [search, kind, entity, hide]) control.addEventListener(control === search ? "input" : "change", applyFilter);
 byId("clear").addEventListener("click", () => {resetFilters(); search.focus();});
@@ -409,6 +453,7 @@ document.addEventListener("click", event => {
   event.preventDefault(); select(key, true);
 });
 if (graph) {
+  window.addEventListener("resize", syncCameraViewport);
   for (const n of nodes) n.querySelector("a").addEventListener("focus", () => centerNode(n.dataset.record));
   graph.addEventListener("pointerdown", e => {
     if (e.button !== 0 || !(e.target instanceof Element) || e.target.closest("a")) return;
@@ -418,7 +463,7 @@ if (graph) {
   graph.addEventListener("pointermove", e => {
     if (!drag || drag.id !== e.pointerId) return;
     const rect = graph.getBoundingClientRect();
-    const scale = Math.max(drag.view[2]/Math.max(1,rect.width),drag.view[3]/Math.max(1,rect.height));
+    const scale = 1/cameraScale(drag.view,[Math.max(1,rect.width),Math.max(1,rect.height)]);
     setView(drag.view[0]-(e.clientX-drag.x)*scale,drag.view[1]-(e.clientY-drag.y)*scale,drag.view[2],drag.view[3]);
   });
   for (const type of ["pointerup","pointercancel","lostpointercapture"]) graph.addEventListener(type, () => {drag=null;});
@@ -877,7 +922,7 @@ def render_explorer_html(projection: dict) -> bytes:
         '<button type="button" data-pan="up" aria-label="Pan up">↑</button>'
         '<button type="button" data-pan="down" aria-label="Pan down">↓</button>'
         '<button id="focus-lineage" type="button" aria-pressed="false">Focus lineage</button>'
-        '<span class="zoom-label" id="zoom-level">100% of fit</span></div>'
+        '<span class="zoom-label" id="zoom-level">100% of last fit</span></div>'
         '<p id="graph-status" class="small muted" role="status" aria-live="polite"></p>'
         '<div class="canvas" id="canvas" tabindex="0" role="region" '
         'aria-label="Interactive topology, arrow keys pan, plus and minus zoom, Home fits">'

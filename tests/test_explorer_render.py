@@ -119,6 +119,13 @@ def test_native_table_is_default_without_script_and_evidence_labels_are_honest()
     assert "hidden" in ids["topology-panel"] and "hidden" in ids["inspector"]
     assert "hidden" in ids["view-switch"] and "hidden" in ids["controls"]
     assert ids["hide-nonmatches"].get("checked") is None
+    assert ids["view-trace"].get("hidden") is None
+    assert ids["center-selected"]["type"] == "button"
+    assert {a["data-pan"] for t, a in tags if t == "button" and "data-pan" in a} == {
+        "left", "right", "up", "down",
+    }
+    assert b"Back to selected record" in document and b"0 omitted" in document
+    assert b"Capture time unknown" in document
     for phrase in (
         b"Not recorded", b"Preserve CSV default.", b"Recorded reason 1.",
         b"Importer supports explicit TSV.", b"2027-01-01", b"Recorded evidence marker",
@@ -143,6 +150,10 @@ def test_empty_projection_and_foreign_reference_fail_closed():
     with pytest.raises(ExplorerRenderError) as caught:
         render_explorer_html(bad)
     assert "SECRET_FOREIGN_TARGET" not in str(caught.value)
+    reversed_order = deepcopy(good)
+    reversed_order["events"].reverse()
+    with pytest.raises(ExplorerRenderError):
+        render_explorer_html(reversed_order)
 
 
 def test_scope_labels_use_text_not_markup_and_preserve_projection_data():
@@ -157,5 +168,6 @@ def test_scope_labels_use_text_not_markup_and_preserve_projection_data():
     assert b"&lt;script&gt;alert(1)&lt;/script&gt;" in document
     assert b"&lt;/script&gt;&lt;img" in document
     assert b"Truncated fields: reasoning" in document
+    assert b'data-reason-truncated="true"' in document
     assert b"https://bad.invalid/x" in document  # escaped recorded text only
     assert b"<img" not in document

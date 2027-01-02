@@ -41,11 +41,11 @@ _STYLE = """
 h1,h2,h3,p{margin:0}h1{font-size:18px;font-weight:650;letter-spacing:-.025em}h2{font-size:15px;font-weight:650}h3{font-size:13px;font-weight:600}bdi{unicode-bidi:isolate;overflow-wrap:anywhere}p,dd{overflow-wrap:anywhere}a{overflow-wrap:anywhere}[hidden]{display:none!important}.skip{position:absolute;left:-999px}.skip:focus{left:8px;top:8px;z-index:5;background:var(--raised);padding:12px}
 .topbar{display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:14px 24px;background:var(--panel);border-bottom:1px solid var(--border);min-height:68px}.brand{font-weight:750;font-size:21px;letter-spacing:-.065em;white-space:nowrap;display:flex;gap:9px;align-items:center}.brand-mark{color:var(--red);letter-spacing:-.18em;font-size:22px}.bar-divider{width:1px;height:24px;background:var(--border)}.top-project{min-width:0;flex:1;overflow-wrap:anywhere;color:var(--muted)}.status-badge{font-size:12px;color:var(--text);border:1px solid var(--border);border-radius:4px;padding:4px 8px;white-space:nowrap}.eyebrow{font:600 11px/1.5 ui-monospace,monospace;letter-spacing:.08em;color:var(--muted);text-transform:uppercase}.muted{color:var(--muted)}.small{font-size:12px}
 .workspace{display:block;min-height:calc(100vh - 68px)}.enhanced .workspace{display:grid;grid-template-columns:minmax(180px,220px) minmax(0,1fr) minmax(300px,37%);min-height:calc(100vh - 68px);align-items:start}.sidebar{border-right:1px solid var(--border);padding:24px 14px;min-width:0;align-self:stretch;background:#101720}.sidebar h2{margin:20px 8px 8px;font-size:13px;color:var(--muted)}.sidebar h2:first-child{margin-top:0}.sidebar-item{width:100%;display:flex;align-items:center;justify-content:space-between;gap:6px;text-align:left;border-color:transparent;background:transparent;font-size:13px;padding:8px 10px;overflow-wrap:anywhere}.sidebar-item span:first-child{min-width:0}.sidebar-count{font:12px ui-monospace,monospace;color:var(--muted)}.sidebar hr{border:0;border-top:1px solid var(--border);margin:20px 4px}.sidebar .small{padding:0 8px}.entity-list{max-height:46vh;overflow:auto}.sidebar-filters{display:grid;gap:3px}.center{min-width:0;padding:24px 20px}.section-heading{display:flex;justify-content:space-between;align-items:start;gap:12px;margin:0 0 16px}.section-heading p{margin-top:4px}.view-switch{display:flex;gap:4px;flex-wrap:wrap}.view-switch button{white-space:nowrap}.controls{display:flex;align-items:end;gap:10px;flex-wrap:wrap;margin-bottom:12px}.controls label{display:block;font-size:12px;margin-bottom:4px;color:var(--muted)}.controls>div{min-width:0;max-width:100%}.search-control{flex:1;min-width:150px}.search-control input{width:100%}.controls select{max-width:min(100%,190px)}.check-control{display:flex!important;align-items:center;gap:8px;min-height:44px;margin:0!important;cursor:pointer;color:var(--text)!important}.check-control input{min-height:0;width:20px;height:20px;accent-color:var(--accent)}.results-summary{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:0 0 12px}
-.table-wrap{border:1px solid var(--border);border-radius:7px;overflow:auto;max-width:100%;background:var(--panel)}table{width:100%;border-collapse:collapse;text-align:left;table-layout:fixed}caption{text-align:left;color:var(--muted);font-size:12px;padding:8px 12px;border-bottom:1px solid var(--border)}thead{background:var(--raised);color:var(--muted);font:600 11px/1.5 ui-monospace,monospace;letter-spacing:.04em;text-transform:uppercase}th,td{padding:13px 11px;vertical-align:top;overflow-wrap:anywhere;border-bottom:1px solid var(--border);font-weight:400}thead th{font-weight:600}thead th:nth-child(1){width:112px}thead th:nth-child(2){width:102px}tbody tr:last-child>*{border-bottom:0}.date-cell{color:var(--muted);font:12px/1.5 ui-monospace,monospace}.date-cell time{display:block}.full-date{word-break:break-all}.record-select{display:block;color:var(--text);text-decoration:none;font-weight:650;min-height:44px;padding:0 0 4px}.record-select:hover{text-decoration:underline}.record-preview{font:12px/1.55 ui-monospace,monospace;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}.row-detail{border-top:1px solid var(--border);margin-top:12px;padding-top:10px}.enhanced .row-detail,.enhanced .full-date{display:none}.enhanced tr.selected{background:var(--selection)}tr.match:not(.selected){background:#1d293c}tr.dim:not(.selected){opacity:1;color:var(--muted)}tr.dim:not(.selected) .record-select{color:var(--muted)}.kind{display:inline-flex;align-items:center;border-radius:4px;border:1px solid var(--border);padding:3px 6px;font:600 11px/1.45 ui-monospace,monospace;overflow-wrap:anywhere;text-transform:lowercase}.kind.negative{color:var(--red);border-color:#794853}.kind.revision{color:var(--accent);border-color:#545b97}.kind.other{color:#d4d9e4}.inspector{align-self:stretch;min-width:0;border-left:1px solid var(--border);background:var(--panel);padding:26px 24px}.inspector-head{display:flex;align-items:start;gap:8px;justify-content:space-between;margin-bottom:20px}.inspector h2{font-size:20px;font-weight:650;line-height:1.35;overflow-wrap:anywhere}.inspector .eyebrow{margin-bottom:7px}.inspector-status{margin-top:8px;color:var(--muted);font-size:13px}.field{padding:15px 0;border-top:1px solid var(--border)}.field h3{margin:0 0 8px;color:var(--muted);font-size:12px;text-transform:none}.field p{font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}.field .reason{background:#0f151e;border:1px solid var(--border);border-radius:6px;padding:12px 14px;font-size:13px;line-height:1.65}.field ul{margin:0;padding-left:18px}.field li{margin:5px 0}.warning{border-left:2px solid var(--red);padding:8px 12px;background:#231e2a;color:var(--text);font-size:13px;margin:10px 0}.scope-info{margin:20px 0 0;border-top:1px solid var(--border);padding-top:12px;font-size:12px;color:var(--muted)}.scope-info summary{cursor:pointer;min-height:44px;padding:10px 0;color:var(--text);font-weight:600}.scope-info p{margin:8px 0}.scope-info ul{padding-left:18px}.scope-info li{margin:5px 0}.record-id{font-size:12px;overflow-wrap:anywhere}
+.table-wrap{border:1px solid var(--border);border-radius:7px;overflow:auto;max-width:100%;background:var(--panel)}table{width:100%;border-collapse:collapse;text-align:left;table-layout:fixed}caption{text-align:left;color:var(--muted);font-size:12px;padding:8px 12px;border-bottom:1px solid var(--border)}thead{background:var(--raised);color:var(--muted);font:600 11px/1.5 ui-monospace,monospace;letter-spacing:.04em;text-transform:uppercase}th,td{padding:13px 11px;vertical-align:top;overflow-wrap:anywhere;border-bottom:1px solid var(--border);font-weight:400}thead th{font-weight:600}thead th:nth-child(1){width:112px}thead th:nth-child(2){width:102px}tbody tr:last-child>*{border-bottom:0}.date-cell{color:var(--muted);font:12px/1.5 ui-monospace,monospace}.date-cell time{display:block}.full-date{word-break:break-all}.record-select{display:block;color:var(--text);text-decoration:none;font-weight:650;min-height:44px;padding:0 0 4px}.record-select:hover{text-decoration:underline}.record-preview{font:12px/1.55 ui-monospace,monospace;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}.row-detail{border-top:1px solid var(--border);margin-top:12px;padding-top:10px}.enhanced .row-detail,.enhanced .full-date{display:none}.enhanced tr.selected{background:var(--selection)}tr.match:not(.selected){background:#1d293c}tr.dim:not(.selected){opacity:1;color:var(--muted)}tr.dim:not(.selected) .record-select{color:var(--muted)}.kind{display:inline-flex;align-items:center;border-radius:4px;border:1px solid var(--border);padding:3px 6px;font:600 11px/1.45 ui-monospace,monospace;overflow-wrap:anywhere;text-transform:lowercase}.kind.negative{color:var(--red);border-color:#794853}.kind.revision{color:var(--accent);border-color:#545b97}.kind.other{color:#d4d9e4}.inspector{align-self:start;position:sticky;top:0;max-height:100vh;overflow:auto;min-width:0;border-left:1px solid var(--border);background:var(--panel);padding:26px 24px}#view-trace{margin-bottom:10px}.inspector-head{display:flex;align-items:start;gap:8px;justify-content:space-between;margin-bottom:20px}.inspector h2{font-size:20px;font-weight:650;line-height:1.35;overflow-wrap:anywhere}.inspector .eyebrow{margin-bottom:7px}.inspector-status{margin-top:8px;color:var(--muted);font-size:13px}.field{padding:15px 0;border-top:1px solid var(--border)}.field h3{margin:0 0 8px;color:var(--muted);font-size:12px;text-transform:none}.field p{font-size:14px;white-space:pre-wrap;overflow-wrap:anywhere}.field .reason{background:#0f151e;border:1px solid var(--border);border-radius:6px;padding:12px 14px;font-size:13px;line-height:1.65}.field ul{margin:0;padding-left:18px}.field li{margin:5px 0}.warning{border-left:2px solid var(--red);padding:8px 12px;background:#231e2a;color:var(--text);font-size:13px;margin:10px 0}.scope-info{margin:20px 0 0;border-top:1px solid var(--border);padding-top:12px;font-size:12px;color:var(--muted)}.scope-info summary{cursor:pointer;min-height:44px;padding:10px 0;color:var(--text);font-weight:600}.scope-info p{margin:8px 0}.scope-info ul{padding-left:18px}.scope-info li{margin:5px 0}.record-id{font-size:12px;overflow-wrap:anywhere}
 .topology-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px}.topology-controls button{min-width:44px}.zoom-label{font:12px ui-monospace,monospace;color:var(--muted)}.canvas{border:1px solid var(--border);border-radius:7px;overflow:hidden;background:#101720;min-height:330px;position:relative}.canvas svg{display:block;width:100%;height:clamp(330px,56vh,650px);touch-action:none;cursor:grab}.canvas svg:active{cursor:grabbing}.node a{cursor:pointer}.node a:focus{outline:none}.node rect{fill:#1b2330;stroke:#697789;stroke-width:1.5}.node.negative rect{stroke:var(--red)}.node.revision rect{stroke:var(--accent)}.node.selected rect,.node a:focus-visible rect{fill:#292d4d;stroke:#d9dfff;stroke-width:3}.node.match rect{stroke:#bcc0ff;stroke-width:2.5}.node text{fill:var(--text);font:13px system-ui,sans-serif;pointer-events:none}.node .node-meta,.lane-label,.edge-label{fill:var(--muted);font:11px ui-monospace,monospace}.node .node-kind{font-weight:600}.node.negative .node-kind{fill:var(--red)}.node.revision .node-kind{fill:var(--accent)}.seam{stroke:#adb2ff;stroke-width:1.5;fill:none}.lane-label{font-size:12px}.edge-label{fill:#d9dfff}.legend{display:flex;gap:16px;flex-wrap:wrap;margin:12px 0;color:var(--muted);font-size:12px}.legend span{display:inline-flex;align-items:center;gap:7px}.legend .swatch{width:12px;height:12px;border:1px solid #8b98aa;border-radius:2px}.legend .negative-swatch{border-color:var(--red)}.legend .revision-swatch{border-color:var(--accent)}.empty{padding:22px;color:var(--muted)}
 @media(max-width:1200px){.enhanced .workspace{grid-template-columns:minmax(160px,190px) minmax(0,1fr) minmax(280px,36%)}.center{padding:20px 14px}.inspector{padding:22px 16px}thead th:nth-child(1){width:89px}thead th:nth-child(2){width:78px}.kind{font-size:10px}}
 @media(max-width:900px){.enhanced .workspace{grid-template-columns:minmax(0,1fr) minmax(280px,42%)}.sidebar{grid-column:1/-1;border-right:0;border-bottom:1px solid var(--border);padding:10px 16px;display:grid;grid-template-columns:1fr 1fr;gap:10px}.sidebar h2,.sidebar hr,.sidebar .small{display:none}.sidebar-filters,.entity-list{min-width:0;display:flex;overflow:auto;max-height:none;gap:4px}.sidebar-item{width:auto;min-width:100px;flex-shrink:0}.topbar{padding:12px 16px;gap:10px}.topbar .bar-divider{display:none}.center{padding:20px 14px}.inspector{padding:20px 14px}}
-@media(max-width:620px){.enhanced .workspace{display:flex;flex-direction:column}.workspace>*{width:100%;min-width:0}.sidebar{display:block}.entity-list{padding-top:6px}.inspector{border-left:0;border-top:1px solid var(--border);padding:20px 16px}.section-heading{display:block}.view-switch{margin-top:12px}.topbar{gap:12px}.top-project{flex-basis:100%;order:4}.status-badge{white-space:normal}.center{padding:16px 12px}.controls{gap:8px}.controls>div{min-width:0}.search-control{flex-basis:100%!important}.check-control{margin-top:4px!important}.canvas svg{height:340px}thead th:nth-child(1){width:78px}thead th:nth-child(2){width:72px}th,td{padding:11px 7px}.record-preview{font-size:11px}.record-select{font-size:13px}}
+@media(max-width:620px){.enhanced .workspace{display:flex;flex-direction:column}.workspace>*{width:100%;min-width:0}.sidebar{display:block}.entity-list{padding-top:6px}.inspector{position:static;max-height:none;overflow:visible;border-left:0;border-top:1px solid var(--border);padding:20px 16px}.section-heading{display:block}.view-switch{margin-top:12px}.topbar{gap:12px}.top-project{flex-basis:100%;order:4}.status-badge{white-space:normal}.center{padding:16px 12px}.controls{gap:8px}.controls>div{min-width:0}.search-control{flex-basis:100%!important}.check-control{margin-top:4px!important}.canvas svg{height:340px}thead th:nth-child(1){width:78px}thead th:nth-child(2){width:72px}th,td{padding:11px 7px}.record-preview{font-size:11px}.record-select{font-size:13px}}
 @media print{body{color:#111;background:#fff}.enhanced .workspace{display:block}.sidebar,.inspector,.controls,.view-switch,#topology-panel{display:none!important}.topbar,.table-wrap,thead{background:#fff;color:#111}.enhanced .row-detail,.enhanced .full-date,#trace-panel{display:block!important}tr[hidden]{display:table-row!important}*{color:#111!important}}
 """
 
@@ -99,17 +99,21 @@ function paintGraph() {
   for (const lane of document.querySelectorAll(".lane-label[data-entity]")) {
     lane.toggleAttribute("hidden", !shownEntities.has(lane.dataset.entity));
   }
+  byId("center-selected").disabled = selected === null || !shown.has(selected);
+  byId("focus-lineage").disabled = selected === null || !graph;
   byId("graph-status").textContent = shown.size + " of " + visible.size +
     " filtered records in topology" + (focused ? " (explicit selected lineage only)." : ".");
 }
 function updateInspector() {
   const row = selected === null ? null : rows[Number(selected)];
-  byId("inspector-title").textContent = row ? row.querySelector(".record-entity").textContent : "No record selected";
+  const title = byId("inspector-title");
+  if (row) title.replaceChildren(row.querySelector(".record-entity").cloneNode(true));
+  else title.textContent = "No record selected";
   const content = byId("inspector-content");
   content.replaceChildren();
   if (!row) {
     content.textContent = rows.length ? "Select a record to inspect its recorded rationale." : "No projected record to inspect. Missing history is not approval.";
-    byId("selected-filter").hidden = true; byId("selection-state").textContent = "No selection";
+    byId("selected-filter").hidden = true; byId("view-trace").disabled = true; byId("selection-state").textContent = "No selection";
     return;
   }
   const detail = row.querySelector(".row-detail");
@@ -123,7 +127,16 @@ function updateInspector() {
         if (original) {
           const box = document.createElement("section"), h = document.createElement("h3");
           box.className = "field"; h.textContent = "Original recorded negative reason";
-          box.append(h, original.cloneNode(true)); fragment.appendChild(box);
+          box.append(h, original.cloneNode(true));
+          if (source.dataset.reasonTruncated === "true") {
+            const caution = document.createElement("p"); caution.className = "warning";
+            caution.textContent = "Original reason is truncated in this projection."; box.appendChild(caution);
+          }
+          if (source.hidden) {
+            const note = document.createElement("p"), revealLink = target.cloneNode(true);
+            note.className = "warning"; note.append("Linked record hidden by filter. ", revealLink); box.appendChild(note);
+          }
+          fragment.appendChild(box);
         }
       }
       const copy = child.cloneNode(true);
@@ -132,6 +145,7 @@ function updateInspector() {
     } else fragment.appendChild(child.cloneNode(true));
   }
   content.appendChild(fragment);
+  byId("view-trace").disabled = false;
   byId("selection-state").textContent = "Recorded " + row.querySelector(".kind").textContent.trim() +
     " • Not independently verified";
   byId("selected-filter").hidden = visible.has(selected);
@@ -169,7 +183,7 @@ function applyFilter() {
   for (const button of document.querySelectorAll("button[data-entity-filter]"))
     button.setAttribute("aria-pressed", String(button.dataset.entityFilter === entity.value));
   paintGraph();
-  if (selected !== null) byId("selected-filter").hidden = visible.has(selected);
+  if (selected !== null) updateInspector();
 }
 function resetFilters() {
   search.value = ""; kind.value = "all"; entity.value = "all"; hide.checked = false;
@@ -178,11 +192,11 @@ function resetFilters() {
 function switchView(next) {
   topology = next;
   byId("trace-panel").hidden = next; byId("topology-panel").hidden = !next;
-  byId("view-trace").hidden = !next;
+  byId("view-trace").textContent = next ? "View in Evidence Trace" : "Back to selected record";
   byId("trace-button").setAttribute("aria-pressed", String(!next));
   byId("topology-button").setAttribute("aria-pressed", String(next));
   if (next) {
-    paintGraph(); if (graph) fit();
+    paintGraph(); if (graph) {fit(); if (selected !== null && visible.has(selected)) centerNode(selected);}
   } else if (selected !== null && visible.has(selected)) {
     rows[Number(selected)].scrollIntoView({block:"nearest"});
   }
@@ -228,11 +242,12 @@ function zoom(factor) {
   const w = view[2]*factor, h = view[3]*factor;
   setView(view[0]+(view[2]-w)/2,view[1]+(view[3]-h)/2,w,h);
 }
-function centerNode(key) {
+function centerNode(key, force=false) {
   if (!graph || !nodes[Number(key)]) return;
   const n = nodes[Number(key)], x = Number(n.dataset.x)+96, y = Number(n.dataset.y)+44;
-  if (x < view[0] || x > view[0]+view[2] || y < view[1] || y > view[1]+view[3] || view[2] > 1250) {
-    const width = Math.min(view[2], 850), height = Math.min(view[3], 500);
+  if (force || x < view[0] || x > view[0]+view[2] || y < view[1] || y > view[1]+view[3] || view[2] > 1250) {
+    const rect = graph.getBoundingClientRect();
+    const width = Math.min(view[2], Math.max(260, rect.width * 1.15)), height = Math.min(view[3], Math.max(180, rect.height * 1.15));
     setView(x-width/2,y-height/2,width,height);
   }
 }
@@ -243,7 +258,7 @@ byId("topology-button").addEventListener("click", () => switchView(true));
 byId("view-trace").addEventListener("click", () => {
   switchView(false);
   if (selected !== null && visible.has(selected)) rows[Number(selected)].querySelector(".record-select").focus();
-  else byId("inspector-title").focus();
+  else search.focus();
 });
 for (const button of document.querySelectorAll("button[data-pan]")) button.addEventListener("click", () => {
   if (!graph) return;
@@ -255,6 +270,9 @@ for (const button of document.querySelectorAll("button[data-pan]")) button.addEv
 byId("zoom-in").addEventListener("click", () => zoom(.8));
 byId("zoom-out").addEventListener("click", () => zoom(1.25));
 byId("fit").addEventListener("click", fit);
+byId("center-selected").addEventListener("click", () => {
+  if (selected !== null && visible.has(selected)) centerNode(selected, true);
+});
 byId("focus-lineage").addEventListener("click", () => {
   if (selected === null) return;
   focused = !focused; byId("focus-lineage").setAttribute("aria-pressed", String(focused));
@@ -402,12 +420,17 @@ def _validate(projection: dict) -> tuple[list[dict], list[dict]]:
             or (state in ("empty", "filtered_empty") and total)):
         _fail()
     by_id: dict[str, dict] = {}
+    previous: tuple[str, str] | None = None
     for row in events:
         if not isinstance(row, dict) or set(row) != _ROW_KEYS:
             _fail()
         ident = _text(row["id"], MAX_ID_BYTES, nonempty=True)
         entity = _text(row["entity_path"], MAX_ENTITY_BYTES, nonempty=True)
-        _canonical_time(row["timestamp"])
+        timestamp = _canonical_time(row["timestamp"])
+        order = (timestamp, ident)
+        if previous is not None and order >= previous:
+            _fail()
+        previous = order
         if ident in by_id or row["change_type"] not in VALID_CHANGE_TYPES:
             _fail()
         if paths and not any(entity == p or entity.startswith(p + ".") for p in paths):
@@ -600,7 +623,8 @@ def _table(events: list[dict], links: list[dict], indices: dict[str, int], entit
         timestamp = _display(row["timestamp"])
         parts.append(
             f'<tr id="record-{i}" tabindex="-1" data-record="{i}" data-category="{category}" '
-            f'data-entity="{entities[row["entity_path"]]}">'
+            f'data-entity="{entities[row["entity_path"]]}" '
+            f'data-reason-truncated="{"true" if "reasoning" in clipped else "false"}">'
             f'<td class="date-cell"><time>{timestamp[:10]}</time>'
             f'<span class="full-date">{timestamp[10:]}</span></td>'
             f'<td><span class="kind {category}">{_display(row["change_type"])}</span></td>'
@@ -690,8 +714,9 @@ def render_explorer_html(projection: dict) -> bytes:
         '<button id="clear" type="button">Clear</button></section>'
         '<div class="results-summary">'
         f'<p id="filter-status" role="status" aria-live="polite">{len(events)} projected records.</p>'
-        f'<p>{projection["shown"]} shown / {projection["total_matching"]} matching</p></div>'
-        f'<p class="small muted">{state_text}</p>'
+        f'<p>{projection["shown"]} shown / {projection["total_matching"]} matching · '
+        f'{projection["omitted"]} omitted</p></div>'
+        f'<p class="small muted">{state_text} · Capture time unknown · Verification not run.</p>'
         '<p class="empty" id="empty-filter" hidden>No matching record in this scope. Missing history is not approval.</p>'
         '<noscript><p class="warning">Interactive views are unavailable without JavaScript. '
         'All projected records and explicit native links remain available below.</p></noscript>'
@@ -704,6 +729,7 @@ def render_explorer_html(projection: dict) -> bytes:
         '<button id="zoom-in" type="button" aria-label="Zoom in">+</button>'
         '<button id="zoom-out" type="button" aria-label="Zoom out">−</button>'
         '<button id="fit" type="button">Fit</button>'
+        '<button id="center-selected" type="button">Center selected</button>'
         '<button type="button" data-pan="left" aria-label="Pan left">←</button>'
         '<button type="button" data-pan="right" aria-label="Pan right">→</button>'
         '<button type="button" data-pan="up" aria-label="Pan up">↑</button>'
@@ -737,7 +763,7 @@ def render_explorer_html(projection: dict) -> bytes:
         '<div class="inspector-head"><div><p class="eyebrow">Record inspector</p>'
         '<h2 id="inspector-title" tabindex="-1">No record selected</h2>'
         '<p id="selection-state" class="inspector-status">No selection</p></div></div>'
-        '<button id="view-trace" type="button" hidden>View in Evidence Trace</button>'
+        '<button id="view-trace" type="button">Back to selected record</button>'
         '<div id="selected-filter" class="warning" hidden>Selected record hidden by a filter in this projection. '
         '<button id="reveal-selected" type="button">Reveal record</button></div>'
         '<div id="inspector-content"></div><p class="scope-info">Recorded data only · '

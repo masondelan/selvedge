@@ -505,6 +505,26 @@ class TestUnreadableDates:
         assert storage.get_decision_status("users.email")["status"] == "active"
         assert storage.get_decision_status("users")["status"] == "active"
 
+    @pytest.mark.parametrize("day,valid", [
+        ("1900-02-29", False),  # century year not divisible by 400
+        ("2000-02-29", True),
+        ("2024-02-29", True),
+        ("2023-02-29", False),
+        ("2023-04-30", True),
+        ("2023-04-31", False),
+    ])
+    def test_calendar_days_use_time_only_if_valid(self, storage, day, valid):
+        log(storage, "cache", "add", "2025-01-01T00:00:00Z", "chosen", project="alpha")
+        raw(storage, "later-write", "cache", "revert",
+            f"{day}T00:00:00.000000Z", "backed out", project="alpha")
+        # A valid old date comes before the add. An impossible date says nothing
+        # about order, so the revert instead comes after the add by write order.
+        status = storage.get_decision_status("cache", project="alpha")
+        assert status["status"] == ("active" if valid else "reverted")
+        assert [row["id"] for row in storage.get_reverted_entities()] == (
+            [] if valid else ["later-write"]
+        )
+
     def test_control_offset_dates_still_sort_by_time(self, storage):
         raw(storage, "a", "cache", "revert", "2026-01-01T09:00:00+09:00", "midnight UTC")
         raw(storage, "b", "cache", "add", "2026-01-01T01:00:00.000000Z", "one UTC")

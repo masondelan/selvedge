@@ -310,6 +310,7 @@ function applyFilter() {
   for (const button of document.querySelectorAll("button[data-entity-filter]"))
     button.setAttribute("aria-pressed", String(button.dataset.entityFilter === entity.value));
   syncMatchPosition(); paintGraph(); updateInspector();
+  fitIfNoVisibleCards();
 }
 function resetFilters() {
   search.value = ""; kind.value = "all"; entity.value = "all"; hide.checked = false; exceptionKey = null;
@@ -329,7 +330,12 @@ function switchView(next) {
   byId("trace-button").setAttribute("aria-pressed", String(!next));
   byId("topology-button").setAttribute("aria-pressed", String(next));
   if (next) {
-    paintGraph(); if (graph) {syncCameraViewport(); if (selected !== null && visible.has(selected)) centerNode(selected);}
+    paintGraph();
+    if (graph) {
+      syncCameraViewport();
+      if (selected !== null && visible.has(selected)) centerNode(selected);
+      fitIfNoVisibleCards();
+    }
   } else if (selected !== null && visible.has(selected)) {
     rows[Number(selected)].scrollIntoView({block:"nearest"});
   }
@@ -370,6 +376,7 @@ function setView(x,y,w,h) {
 function fit() {
   const size = viewport();
   if (!size) return;
+  drag = null;
   const selectedNodes = nodes.filter(n => !n.hasAttribute("hidden"));
   fitContent = bounds;
   if (selectedNodes.length) {
@@ -379,6 +386,15 @@ function fit() {
     fitContent = [minX,minY,Math.max(180,maxX-minX),Math.max(100,maxY-minY)];
   }
   setCamera(cameraFit(bounds,size,fitContent),size,true);
+}
+function fitIfNoVisibleCards() {
+  if (!viewport()) return;
+  const shown = nodes.filter(n => !n.hasAttribute("hidden"));
+  const intersects = n => {
+    const x = Number(n.dataset.x), y = Number(n.dataset.y);
+    return x < view[0]+view[2] && x+192 > view[0] && y < view[1]+view[3] && y+92 > view[1];
+  };
+  if (shown.length && !shown.some(intersects)) fit();
 }
 function syncCameraViewport() {
   const size = viewport();

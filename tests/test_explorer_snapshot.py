@@ -11,6 +11,7 @@ from contextlib import closing
 from copy import deepcopy
 from html.parser import HTMLParser
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -45,6 +46,18 @@ def _snapshot(path, events=()):
         assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
     assert path.read_bytes()[18:20] == b"\x01\x01"
     return path
+
+
+def _legacy_snapshot(path, events):
+    """Represent links that older stores could contain but new writes refuse."""
+    storage = SelvedgeStorage(path)
+    with pytest.raises(ValueError, match="supersedes id"):
+        storage.log_event_batch(events)
+    assert storage.get_history(limit=100) == []
+    # Fixture construction only: retain the historical invalid link bytes and
+    # normal hash-chain writer. The real projection/renderer runs unpatched.
+    with patch.object(SelvedgeStorage, "_check_supersede_links", return_value=None):
+        return _snapshot(path, events)
 
 
 def _tree(directory):
@@ -297,7 +310,7 @@ def test_empty_filtered_and_exact_literal_project_scope(tmp_path):
 @requires_projection
 def test_scoped_links_never_expose_foreign_or_unselected_targets(tmp_path):
     foreign = "FOREIGN_SENTINEL_ID"
-    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+    snapshot = _legacy_snapshot(tmp_path / "closed.sqlite", [
         _event("a", minute=1),
         _event("b", minute=2),
         _event("other-entity", entity="other.entity", minute=3),
@@ -734,7 +747,7 @@ class _RenderedHTML(HTMLParser):
 @requires_projection
 def test_render_offline_document_escapes_payload_and_hashes_exact_inline_assets(tmp_path):
     hostile = '</script><img src="https://evil.invalid/x" onerror="alert(1)"> & \u202e \u2028 \u2029'
-    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+    snapshot = _legacy_snapshot(tmp_path / "closed.sqlite", [
         _event("local", reason=hostile, actor="مرحبا"),
         _event("revision", kind="supersede", supersedes="local", minute=1),
         _event("foreign", project="other", reason="FOREIGN_SENTINEL"),
@@ -773,7 +786,7 @@ def test_render_offline_document_escapes_payload_and_hashes_exact_inline_assets(
 
 @requires_projection
 def test_render_graph_table_and_explicit_edge_use_identical_records(tmp_path):
-    snapshot = _snapshot(tmp_path / "closed.sqlite", [
+    snapshot = _legacy_snapshot(tmp_path / "closed.sqlite", [
         _event("a", minute=1),
         _event("revision-a", kind="supersede", supersedes="a", minute=2),
         _event("unresolved", kind="supersede", supersedes="outside-scope", minute=3),
